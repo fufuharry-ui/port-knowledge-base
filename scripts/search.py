@@ -580,9 +580,11 @@ def _build_contradiction_hint(top_docs: list[dict],
     if not top_ids:
         return ""
     try:
-        from scripts.consistency import contradictions_for_docs, load_contradictions
+        from scripts.consistency import (
+            contradictions_for_docs, extract_effective_contradictions, load_contradictions,
+        )
         if contradictions is None:
-            contradictions = load_contradictions().get("contradictions", [])
+            contradictions = extract_effective_contradictions(load_contradictions())
     except Exception:
         return ""
     hits = contradictions_for_docs(top_ids, contradictions)

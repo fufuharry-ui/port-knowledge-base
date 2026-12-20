@@ -90,3 +90,16 @@ def test_layer3_contradiction_outside_top_set_no_hint(mock_llm, mock_sum, mock_f
         "q", _top_docs(), None, "m", _index(), contradictions=contradiction,
     )
     assert "不一致" not in answer
+
+
+def test_implicit_hint_only_projects_live_confirmed_evidence(audit_case):
+    from scripts.search import _build_contradiction_hint
+    a = audit_case
+    a.run(a.row(), a.row("C", False))
+    a.run()
+    assert "latency" in _build_contradiction_hint(_top_docs(), None)
+    (a.raw / "doc_B.txt").unlink()
+    assert _build_contradiction_hint(_top_docs(), None) == ""
+    with patch("scripts.consistency.load_contradictions", return_value={
+            "run_status": "legacy_unverified", "contradictions": _CONTRADICTION}):
+        assert _build_contradiction_hint(_top_docs(), None) == ""

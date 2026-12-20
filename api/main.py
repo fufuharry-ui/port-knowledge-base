@@ -1,14 +1,15 @@
+import asyncio
 import json
 import logging
 import os
 import threading
-from contextlib import asynccontextmanager, redirect_stdout
+from contextlib import asynccontextmanager, contextmanager, redirect_stdout
 import io
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PureWindowsPath
 from typing import AsyncIterable
-from fastapi import FastAPI, Request, UploadFile, File, BackgroundTasks, HTTPException
+from fastapi import Body, FastAPI, Request, UploadFile, File, BackgroundTasks, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
@@ -52,7 +53,8 @@ from scripts.search import (
 from scripts.ontology import expand_query_with_ontology, get_entity_neighbors
 from scripts.lint import Linter
 from scripts.consistency import (
-    run_consistency_check, load_contradictions, find_contradiction_candidates,
+    run_consistency_check, load_contradictions, extract_effective_contradictions,
+    audit_context, ConsistencyConflict,
 )
 
 logger = logging.getLogger(__name__)
@@ -1075,7 +1077,7 @@ async def search_stream(q: str):
             yield {"data": json.dumps({"type": "thought", "step": 3, "message": "✍️ 生成精确回答并注入原文引用..."})}
             try:
                 # Big-Loop #3: 加载已知矛盾,Top 文档间有矛盾 → 回答附 ⚠️ 提示
-                contradictions = load_contradictions().get("contradictions", [])
+                contradictions = extract_effective_contradictions(load_contradictions())
                 model = os.environ.get("SEARCH_MODEL", "gpt-4o")
                 for token in layer3_answer_stream(
                     q, top_docs, client, model, index, contradictions=contradictions,
@@ -1155,7 +1157,7 @@ async def qa_stream(request: QAQuery):
             # Step 6: Stream answer (Big-Loop #5: 真流式透传 token,首 token 立即可见)
             try:
                 # Big-Loop #3: 加载已知矛盾,Top 文档间有矛盾 → 回答附 ⚠️ 提示
-                contradictions = load_contradictions().get("contradictions", [])
+                contradictions = extract_effective_contradictions(load_contradictions())
                 for token in layer3_answer_stream(
                     request.query, top_docs, client, model, index,
                     contradictions=contradictions, history=request.history,
@@ -1187,37 +1189,75 @@ async def lint_endpoint():
 
 # ─── GET/POST /api/v1/consistency (Big-Loop #3: 跨文档一致性稽核) ─────────────
 
-async def consistency_get():
-    """查看已知矛盾报告(不触发 LLM,只读 contradictions.yaml)。"""
-    report = load_contradictions()
-    return {
-        "status": "success",
-        "total": report.get("total", 0),
-        "candidates_checked": report.get("candidates_checked", 0),
-        "last_updated": report.get("last_updated"),
-        "contradictions": report.get("contradictions", []),
-    }
+async def consistency_get(request: Request):
+    runtime = _endpoint_runtime(request)
+    base = _runtime_base_dir(runtime) if runtime else BASE_DIR
+    with audit_context(base=base):
+        report = await asyncio.to_thread(load_contradictions)
+        effective = await asyncio.to_thread(extract_effective_contradictions, report)
+    return {**report, "status": "success", "effective_contradictions": effective}
 
 
-async def consistency_run():
-    """触发全库一致性稽核:生成候选对 → LLM 逐对判定 → 写 contradictions.yaml。
+class ConsistencyRequest(BaseModel):
+    retry_failed_only: bool = False
+    base_run_id: str | None = None
 
-    返回报告摘要。LLM 不可用/无候选 → 返回空报告(降级,不报错)。
-    """
+
+@contextmanager
+def _consistency_guard(runtime):
+    """E005 lock order. Never hold a compile lock during model inference."""
+    if runtime is None:
+        raise HTTPException(503, detail={"code": "recovery_required"})
+    if not COMPILE_SCHEDULE_LOCK.acquire(blocking=False):
+        raise HTTPException(409, detail={"code": "compile_in_progress"})
+    try:
+        if not COMPILE_EXECUTION_LOCK.acquire(blocking=False):
+            raise HTTPException(409, detail={"code": "compile_in_progress"})
+        try:
+            try:
+                runtime.readiness.require_ready()
+            except RuntimeError:
+                raise HTTPException(503, detail={"code": "recovery_required"}) from None
+            if _list_active_manifests_guarded(runtime):
+                raise HTTPException(409, detail={"code": "compile_in_progress"})
+            yield
+        finally:
+            COMPILE_EXECUTION_LOCK.release()
+    finally:
+        COMPILE_SCHEDULE_LOCK.release()
+
+
+def _consistency_worker(runtime, body, cancelled):
+    client_error = "llm_configuration"
     try:
         client = get_llm_client()
-        model = os.environ.get("RELATE_MODEL", os.environ.get("SEARCH_MODEL", "gpt-4o"))
-        report = run_consistency_check(client, model)
-    except Exception as e:
-        return {"status": "error", "message": f"稽核失败: {e}", "total": 0,
-                "contradictions": []}
-    return {
-        "status": "success",
-        "total": report.get("total", 0),
-        "candidates_checked": report.get("candidates_checked", 0),
-        "last_updated": report.get("last_updated"),
-        "contradictions": report.get("contradictions", []),
-    }
+    except Exception as exc:
+        client = None
+        if is_quota_error(exc):
+            client_error = "model_quota"
+    model = os.getenv("RELATE_MODEL") or os.getenv("SEARCH_MODEL") or "gpt-4o"
+    with audit_context(base=_runtime_base_dir(runtime), cancel_event=cancelled,
+                       publish_guard=lambda: _consistency_guard(runtime), client_error=client_error):
+        if body and body.retry_failed_only:
+            return run_consistency_check(client, model, retry_failed_only=True, base_run_id=body.base_run_id)
+        return run_consistency_check(client, model)
+
+
+async def consistency_run(request: Request, body: ConsistencyRequest | None = Body(default=None)):
+    cancelled = threading.Event()
+    try:
+        report = await asyncio.to_thread(_consistency_worker, _endpoint_runtime(request), body, cancelled)
+        return {"status": "success", **report}
+    except asyncio.CancelledError:
+        cancelled.set()
+        raise
+    except ConsistencyConflict as exc:
+        raise HTTPException(409, detail={"code": str(exc)}) from None
+    except HTTPException:
+        raise
+    except Exception:
+        return {"status": "error", "error_code": "audit_failed", "total": 0,
+                "contradictions": [], "publish_confirmed": False, "persisted": False}
 
 
 # ─── E005 Task 8:lifespan、单实例锁与启动恢复门禁 ────────────────────────────

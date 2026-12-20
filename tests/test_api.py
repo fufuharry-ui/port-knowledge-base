@@ -234,16 +234,15 @@ def test_search_stream_passes_ontology_to_layer1(
 @patch("api.main.layer1_filter")
 @patch("api.main.get_llm_client")
 def test_qa_passes_contradictions_to_layer3(
-    mock_client, mock_l1, mock_l2, mock_l3_stream, mock_load_con
+    mock_client, mock_l1, mock_l2, mock_l3_stream, mock_load_con, audit_case
 ):
     """P0 回归守卫(Big-Loop #3/#5):/qa 必须把 contradictions 传给 layer3_answer_stream。
     Loop #5 起 /qa 主路径改用真流式 layer3_answer_stream;矛盾提示参数必须照传,
     否则 Layer3 的矛盾提示在 /qa 上完全不生效。本测试防止断线。
     """
     mock_l1.return_value = [{"id": "doc_A", "title": "A"}]
-    mock_load_con.return_value = {"contradictions": [
-        {"doc_a": "doc_A", "doc_b": "doc_B", "conflict_point": "x"},
-    ]}
+    a = audit_case
+    mock_load_con.return_value = a.run(a.row(), a.row("C", False))
 
     response = client.post("/api/v1/qa", json={"query": "岸桥远控"})
     assert response.status_code == 200
@@ -252,6 +251,22 @@ def test_qa_passes_contradictions_to_layer3(
     _args, kwargs = mock_l3_stream.call_args
     assert "contradictions" in kwargs, "/qa 未向 layer3_answer_stream 传 contradictions"
     assert kwargs["contradictions"], "/qa 传入的 contradictions 为空(断线)"
+    assert kwargs["contradictions"][0]["conflict_point"] == "latency"
+    mock_load_con.assert_called_once_with()
+    for state in ("legacy", "changed", "deleted"):
+        if state == "legacy":
+            mock_load_con.return_value["run_status"] = "legacy_unverified"
+        else:
+            mock_load_con.return_value["run_status"] = "completed"
+            if state == "changed":
+                (a.raw / "doc_A.txt").write_text("changed")
+            else:
+                a.index.write_text("documents: []")
+        for request in (lambda: client.post("/api/v1/qa", json={"query": "q"}),
+                        lambda: client.get("/api/v1/search/stream?q=q")):
+            mock_l3_stream.reset_mock()
+            assert request().status_code == 200
+            assert mock_l3_stream.call_args.kwargs["contradictions"] == []
 
 
 @patch("api.main.layer3_answer_stream", return_value=iter(["mock answer"]))
@@ -1846,3 +1861,161 @@ def test_lint_truthful_api(tmp_path, monkeypatch):
     assert r["missing_concepts_status"] == "not_evaluated"
     assert r["persisted"] and r["log_recorded"] and r["contradictions_error"]
     assert "SECRET" not in response.text and "OPENAI" not in response.text
+
+
+AUDIT = "/api/v1/consistency"
+
+
+def retry(rid=None):
+    body = {"retry_failed_only": True}
+    if rid:
+        body["base_run_id"] = rid
+    return client.post(AUDIT, json=body)
+
+
+def refused(response, code, status=409):
+    assert response.status_code == status
+    assert response.json() == {"detail": {"code": code}}
+
+
+def test_no_key_no_candidates_then_configuration_failure(audit_case):
+    a = audit_case
+    first = a.run(a.row(), a.row("C"))
+    with patch("api.main.get_llm_client", side_effect=RuntimeError("SECRET OPENAI_API_KEY")):
+        a.seed(0)
+        r = client.post(AUDIT).json()
+        assert r["run_status"] == "no_candidates" and r["candidates_total"] == 0
+        a.seed(1)
+        r = client.post(AUDIT).json()
+        assert r["status"] == "error" and r["total"] == 0
+        assert r["last_complete_report"]["run_id"] == first["run_id"] and "SECRET" not in str(r)
+
+
+def test_retry_exact_four_pairs_and_conflicts(audit_case):
+    a = audit_case
+    a.seed(6)
+    r = a.run(a.row(), a.row("C", False))
+    assert r["failed_count"] == 4
+    model = a.provider(a.response(*(a.row(b, False) for b in "DEFG")))
+    with patch("api.main.get_llm_client", return_value=model):
+        refused(retry(), "stale_run")
+        refused(retry("earlier"), "stale_run")
+        response = retry(r["run_id"])
+        assert response.status_code == 200
+        data = response.json()
+        assert data["run_status"] == "completed" and data["judged_count"] == 6
+        assert data["conflicts_count"] == 1 and data["total"] == 1
+        refused(retry(data["run_id"]), "no_retryable_pairs")
+        assert model.chat.completions.create.call_count == 1
+        args = model.chat.completions.create.call_args.kwargs
+        assert args["timeout"] == 60
+        prompt = args["messages"][1]["content"]
+        assert prompt.count("doc_a=") == 4 and all("doc_b=doc_" + b in prompt for b in "DEFG")
+    read = client.get(AUDIT).json()
+    assert read["input_current"] is True and len(read["effective_contradictions"]) == 1
+    (a.raw / "doc_B.txt").write_text("edited")
+    assert client.get(AUDIT).json()["effective_contradictions"] == []
+    refused(retry(data["run_id"]), "input_changed")
+
+
+@pytest.mark.parametrize("content,code", [
+    ("contradictions: []\ntotal: 0", "legacy_report_not_retryable"),
+    ("[", "corrupt_report")])
+def test_retry_untrusted_rejected(audit_case, content, code):
+    a = audit_case
+    a.main.parent.mkdir()
+    a.main.write_text(content)
+    refused(retry("old"), code)
+    assert a.main.read_text() == content
+
+
+@pytest.mark.parametrize("case,code", [
+    ("active", "compile_in_progress"), ("scan_error", "recovery_required"),
+    ("unready", "recovery_required"), ("input", "input_changed"),
+    ("replacement", "stale_run"), ("locked", "compile_in_progress")])
+def test_short_publish_gate(audit_case, case, code, monkeypatch):
+    import api.main as api
+    a = audit_case
+    def change(**kwargs):
+        assert not api.COMPILE_SCHEDULE_LOCK.locked()
+        assert not api.COMPILE_EXECUTION_LOCK.locked()
+        if case == "active":
+            monkeypatch.setattr(api, "list_active_manifests", lambda config: [object()])
+        if case == "scan_error":
+            monkeypatch.setattr(api, "list_active_manifests", MagicMock(side_effect=OSError("SECRET")))
+        if case == "unready":
+            unmanaged_app.state.runtime.readiness.mark_recovery_required("rollback_failed")
+        if case == "input":
+            a.index.write_text("documents: []")
+        if case == "replacement":
+            a.main.parent.mkdir(exist_ok=True)
+            a.main.write_text("other")
+        if case == "locked":
+            api.COMPILE_EXECUTION_LOCK.acquire()
+        return a.response(a.row(), a.row("C"))
+    model = MagicMock()
+    model.chat.completions.create.side_effect = change
+    try:
+        with patch("api.main.get_llm_client", return_value=model):
+            refused(client.post(AUDIT), code, 503 if code == "recovery_required" else 409)
+        assert model.chat.completions.create.called
+        if case == "replacement":
+            assert a.main.read_text() == "other"
+        else:
+            assert not a.main.exists()
+        assert not a.snapshots.exists()
+    finally:
+        if case == "locked" and api.COMPILE_EXECUTION_LOCK.locked():
+            api.COMPILE_EXECUTION_LOCK.release()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_request_owns_lock_until_worker_stops(audit_case, monkeypatch):
+    import asyncio
+    import threading
+    from types import SimpleNamespace
+    import api.main as api
+    a = audit_case
+    a.seed(6)
+    entered, release = threading.Event(), threading.Event()
+    def stall(**kw):
+        entered.set()
+        release.wait(4)
+        return a.response(a.row())
+    model = MagicMock()
+    model.chat.completions.create.side_effect = stall
+    monkeypatch.setattr(api, "get_llm_client", lambda: model)
+    task = asyncio.create_task(api.consistency_run(SimpleNamespace(app=unmanaged_app), None))
+    try:
+        assert await asyncio.to_thread(entered.wait, 2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        refused(await asyncio.to_thread(client.post, AUDIT), "consistency_busy")
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+    for _ in range(100):
+        if not a.mod.report_lock(a.main).locked():
+            break
+        await asyncio.sleep(0.01)
+    assert not a.mod.report_lock(a.main).locked()
+    assert not a.main.exists() and model.chat.completions.create.call_count == 1
+
+
+def test_retry_without_client_never_returns_contradictory_counts(audit_case):
+    a = audit_case
+    first = a.run(a.row())
+    with patch("api.main.get_llm_client", side_effect=RuntimeError("SECRET")):
+        response = retry(first["run_id"]).json()
+    assert response["status"] == "error" and response["total"] == 0
+    assert response.get("conflicts_count", 0) == len(response["contradictions"]) == 0
+    assert a.mod.load_contradictions()["run_id"] == first["run_id"]
+
+
+def test_initial_compile_guard_skips_model_and_writes(audit_case):
+    model = MagicMock()
+    with patch("api.main.get_llm_client", return_value=model), patch("api.main.list_active_manifests", return_value=[object()]):
+        refused(client.post(AUDIT), "compile_in_progress")
+    assert not audit_case.main.exists()
+    model.chat.completions.create.assert_not_called()

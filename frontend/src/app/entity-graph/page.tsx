@@ -3,7 +3,7 @@
  * 输入术语 + 深度 → 展示多跳邻居术语 + 关系边表格(谁依赖/属于/支撑谁)
  */
 'use client';
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useSearchParams } from 'next/navigation';
 import { Share2 } from 'lucide-react';
 import { PageHeader } from '@/components/ui/PageHeader';
@@ -34,7 +34,8 @@ function EntityGraphContent() {
     const [term, setTerm] = useState('5G技术');
     const [depth, setDepth] = useState(2);
     const [data, setData] = useState<EntityGraphData | null>(null);
-    const [loading, setLoading] = useState(false);
+    const [pending, setPending] = useState<{ term: string; depth: number } | null>(null);
+    const latestRequest = useRef(0);
     const [error, setError] = useState<string | null>(null);
 
     // Big-Loop #7: 接受 ?term= 预填(从文档枢纽的实体 chip 穿梭过来)
@@ -48,21 +49,25 @@ function EntityGraphContent() {
         }
     }, [searchParams]);
 
-    const lookup = async (e?: React.FormEvent) => {
-        e?.preventDefault();
-        if (!term.trim()) return;
-        setLoading(true);
+    const lookup = async (requestedTerm: string) => {
+        const query = requestedTerm.trim();
+        if (!query) return;
+        const requestId = ++latestRequest.current;
+        setPending({ term: query, depth });
         setError(null);
+        setData(null);
         try {
-            const result = await fetchEntityGraph(term.trim(), depth);
-            setData(result);
+            const result = await fetchEntityGraph(query, depth);
+            if (requestId === latestRequest.current) setData(result);
         } catch (err: unknown) {
-            setError(err instanceof Error ? err.message : String(err));
-            setData(null);
+            if (requestId === latestRequest.current) {
+                setError(err instanceof Error ? err.message : String(err));
+            }
         } finally {
-            setLoading(false);
+            if (requestId === latestRequest.current) setPending(null);
         }
     };
+    const submitting = pending?.term === term.trim() && pending.depth === depth;
 
     return (
         <div className="mx-auto max-w-5xl px-6 py-10">
@@ -75,7 +80,7 @@ function EntityGraphContent() {
 
             {/* Search bar */}
             <Card className="mb-5">
-                <form onSubmit={lookup} className="flex flex-wrap items-center gap-2.5 p-3">
+                <form onSubmit={e => { e.preventDefault(); void lookup(term); }} className="flex flex-wrap items-center gap-2.5 p-3">
                     <input
                         value={term}
                         onChange={e => setTerm(e.target.value)}
@@ -92,11 +97,13 @@ function EntityGraphContent() {
                         <option value={2}>2 跳</option>
                         <option value={3}>3 跳</option>
                     </select>
-                    <Button type="submit" disabled={loading}>
-                        {loading ? '查询中…' : '探索'}
+                    <Button type="submit" disabled={submitting}>
+                        {submitting ? '查询中…' : '探索'}
                     </Button>
                 </form>
             </Card>
+
+            {pending && <p role="status" className="py-6 text-center text-sm text-ink-3">正在查询「{pending.term}」的 {pending.depth} 跳邻居…</p>}
 
             {error && (
                 <div
@@ -124,7 +131,7 @@ function EntityGraphContent() {
                                     <button
                                         key={nb}
                                         type="button"
-                                        onClick={() => setTerm(nb)}
+                                        onClick={() => { setTerm(nb); void lookup(nb); }}
                                         className="cursor-pointer rounded-full border border-accent/25 bg-accent-soft px-3 py-1 text-xs font-medium text-accent-ink transition-colors hover:bg-accent/15"
                                     >
                                         {nb}
@@ -175,7 +182,7 @@ function EntityGraphContent() {
                 </div>
             )}
 
-            {!data && !loading && !error && (
+            {!data && !pending && !error && (
                 <Card className="py-12 text-center text-[13px] text-ink-3">
                     输入术语并点击「探索」查看其语义邻居
                 </Card>

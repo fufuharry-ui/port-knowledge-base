@@ -8,6 +8,7 @@ import { getUserFacingErrorMessage } from '@/lib/api';
 import { cn } from '@/lib/utils';
 
 interface UploadItem {
+    id: number;
     file: File;
     state: 'uploading' | 'done' | 'error';
     result?: UploadResult;
@@ -18,35 +19,33 @@ interface UploadZoneProps {
     onUpload: (file: File) => Promise<UploadResult>;
 }
 
-const ACCEPTED_EXTENSIONS = ['.pdf', '.docx', '.doc', '.md', '.markdown', '.txt', '.html'];
-const ACCEPTED_MIME = ['application/pdf', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-    'application/msword', 'text/markdown', 'text/plain', 'text/html'];
-
-function isFileAccepted(file: File): boolean {
-    const ext = '.' + file.name.split('.').pop()?.toLowerCase();
-    return ACCEPTED_EXTENSIONS.includes(ext) || ACCEPTED_MIME.includes(file.type);
-}
+const ACCEPTED_EXTENSIONS = ['.pdf', '.docx', '.doc', '.md', '.markdown', '.txt', '.html', '.htm'];
 
 export default function UploadZone({ onUpload }: UploadZoneProps) {
     const [isDragging, setIsDragging] = useState(false);
     const [items, setItems] = useState<UploadItem[]>([]);
-    const [typeError, setTypeError] = useState<string | null>(null);
     const fileInputRef = useRef<HTMLInputElement>(null);
+    const nextItemId = useRef(0);
 
     const processFile = useCallback(async (file: File) => {
-        setTypeError(null);
-        if (!isFileAccepted(file)) {
-            setTypeError(`不支持 ".${file.name.split('.').pop()}" 格式。支持: PDF / DOCX / MD / TXT`);
+        const id = ++nextItemId.current;
+        const ext = file.name.slice(file.name.lastIndexOf('.')).toLowerCase();
+        const supported = ACCEPTED_EXTENSIONS.includes(ext);
+        if (!supported || file.size === 0) {
+            const error = !supported
+                ? '不支持该文件格式，请选择 PDF、DOCX、DOC、MD、TXT 或 HTML 文件。'
+                : '文件为空，请选择有内容的文件后重新上传。';
+            setItems(prev => [{ id, file, state: 'error', error }, ...prev]);
             return;
         }
-        const item: UploadItem = { file, state: 'uploading' };
+        const item: UploadItem = { id, file, state: 'uploading' };
         setItems(prev => [item, ...prev]);
         try {
             const result = await onUpload(file);
-            setItems(prev => prev.map(i => i.file === file ? { ...i, state: 'done', result } : i));
+            setItems(prev => prev.map(i => i.id === id ? { ...i, state: 'done', result } : i));
         } catch (err) {
             const message = getUserFacingErrorMessage(err, '上传失败，请稍后重试');
-            setItems(prev => prev.map(i => i.file === file ? { ...i, state: 'error', error: message } : i));
+            setItems(prev => prev.map(i => i.id === id ? { ...i, state: 'error', error: message } : i));
         }
     }, [onUpload]);
 
@@ -114,24 +113,12 @@ export default function UploadZone({ onUpload }: UploadZoneProps) {
                 </div>
             </div>
 
-            {/* 类型错误 */}
-            {typeError && (
-                <div
-                    data-testid="upload-error"
-                    role="alert"
-                    className="flex items-center gap-2 rounded-lg border border-danger/25 bg-danger-soft px-4 py-3 text-[13px] font-medium text-danger-ink"
-                >
-                    <XCircle size={16} className="shrink-0" />
-                    {typeError}
-                </div>
-            )}
-
             {/* 上传条目 */}
             {items.length > 0 && (
                 <div className="flex flex-col gap-2">
                     {items.map((item, i) => (
                         <div
-                            key={`${item.file.name}-${item.file.lastModified}`}
+                            key={item.id}
                             data-testid={item.result?.doc_id ? `upload-item-${item.result.doc_id}` : `upload-item-${i}`}
                             className={cn(
                                 'flex items-center gap-3 rounded-lg border px-4 py-3',
@@ -151,16 +138,17 @@ export default function UploadZone({ onUpload }: UploadZoneProps) {
                                 )}
                                 {item.state === 'done' && !item.result?.skipped && (
                                     <p className="mt-0.5 text-[11px] text-success-ink">
-                                        摄入成功，后台编译中…
+                                        已受理。
                                         <Link href="/wiki" className="ml-2 inline-flex items-center gap-0.5 font-medium text-accent hover:underline">
-                                            去仪表盘看编译进度 <ArrowRight size={11} />
+                                            到知识库目录查看编译状态 <ArrowRight size={11} />
                                         </Link>
+                                        。若刷新目录后仍找不到该文件，请重新上传。
                                     </p>
                                 )}
                                 {item.result?.skipped && (
                                     <p className="mt-0.5 text-[11px] font-medium text-warning-ink">文件已存在，已跳过</p>
                                 )}
-                                {item.error && <p className="mt-0.5 text-[11px] text-danger-ink">{item.error}</p>}
+                                {item.error && <p role="alert" data-testid="upload-error" className="mt-0.5 text-[11px] text-danger-ink">{item.error}</p>}
                             </div>
                         </div>
                     ))}

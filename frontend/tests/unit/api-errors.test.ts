@@ -57,6 +57,7 @@ describe('structured API errors', () => {
     });
 
     test.each([
+        ['model_quota', '模型服务额度不足，请联系管理员恢复额度后重试'],
         ['llm_configuration', '模型服务暂不可用，请联系管理员检查配置'],
         ['service_unavailable', '编译服务暂不可用，请稍后重试'],
         ['timeout', '编译服务响应超时，请稍后重试'],

@@ -2,6 +2,7 @@
  * tests/unit/search-progress.test.ts — 搜索进度反馈 TDD 测试 (落地增强)
  * 验证 sse.ts 解析 thought 事件并触发 onThought 回调
  */
+export {};
 
 // jsdom 无 TextEncoder,补 polyfill
 const { TextEncoder, TextDecoder } = require('util');

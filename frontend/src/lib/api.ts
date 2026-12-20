@@ -10,6 +10,7 @@ export const API_BASE =
 
 /** 文档终态编译/回滚失败的稳定机器错误码(见 raw meta error_code) */
 export type DocumentCompileErrorCode =
+    | 'model_quota'
     | 'llm_configuration'
     | 'service_unavailable'
     | 'timeout'
@@ -30,6 +31,7 @@ export type CompileErrorCode = DocumentCompileErrorCode | CompileRequestErrorCod
 
 /** 错误码 → 固定中文用户文案(不暴露后端原始 detail) */
 const COMPILE_ERROR_MESSAGES: Record<CompileErrorCode, string> = {
+    model_quota: '模型服务额度不足，请联系管理员恢复额度后重试',
     compile_in_progress: '该文档正在编译，请稍后再试',
     knowledge_base_busy: '知识库正在执行编译任务，请稍后重试',
     compile_transaction_unavailable: '编译任务暂时无法创建，请稍后重试或联系管理员',

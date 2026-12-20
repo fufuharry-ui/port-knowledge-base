@@ -2,6 +2,8 @@
  * tests/unit/api.reasoning.test.ts — 推理能力 API 客户端 TDD 测试 (Big-Loop #4)
  * 验证 lib/api.ts 新增的本体/实体图谱/一致性三个端点封装
  */
+export {};
+
 const mockFetch = jest.fn();
 global.fetch = mockFetch;
 

@@ -4,8 +4,7 @@
  */
 import '@testing-library/jest-dom';
 import React from 'react';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
-import userEvent from '@testing-library/user-event';
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import UploadZone from '@/components/UploadZone';
 import { ApiError } from '@/lib/api';
 
@@ -67,6 +66,35 @@ describe('UploadZone', () => {
         await waitFor(() => {
             expect(onUpload).toHaveBeenCalledWith(file);
         });
+    });
+
+    test('keeps individual validation errors and accepts the valid file in a mixed batch', async () => {
+        const onUpload = jest.fn().mockResolvedValue({ doc_id: 'doc_valid', skipped: false, status: 'processing' });
+        render(<UploadZone onUpload={onUpload} />);
+        const empty = new File([], '空附件.txt', { type: 'text/plain' });
+        const unsupported = new File(['text'], '错误附件.xyz', { type: 'text/plain' });
+        const valid = new File(['资料正文'], '有效资料.txt', { type: 'text/plain' });
+
+        fireEvent.drop(screen.getByTestId('dropzone'), { dataTransfer: { files: [empty, unsupported, valid] } });
+
+        const receipt = await screen.findByTestId('upload-item-doc_valid');
+        const alerts = screen.getAllByRole('alert').map(el => el.textContent);
+        expect(alerts).toEqual(expect.arrayContaining([expect.stringMatching(/空文件|文件为空/), expect.stringMatching(/不支持/)]));
+        expect(onUpload.mock.calls.map(([file]) => file.name)).toEqual(['有效资料.txt']);
+        expect(receipt).toHaveTextContent(/有效资料/);
+    });
+
+    test('distinguishes acceptance from progress and tells the user where to verify or retry', async () => {
+        const onUpload = jest.fn().mockResolvedValue({ doc_id: 'doc_new', status: 'processing', skipped: false });
+        render(<UploadZone onUpload={onUpload} />);
+        fireEvent.drop(screen.getByTestId('dropzone'), {
+            dataTransfer: { files: [new File(['正文'], '资料.txt')] },
+        });
+        const receipt = await screen.findByTestId('upload-item-doc_new');
+        expect(receipt).toHaveTextContent(/已受理/);
+        expect(receipt).not.toHaveTextContent(/后台编译中/);
+        expect(within(receipt).getByRole('link', { name: /目录/ })).toHaveAttribute('href', '/wiki');
+        expect(receipt).toHaveTextContent(/重新上传/);
     });
 
     test('shows upload progress with doc_id after successful upload', async () => {

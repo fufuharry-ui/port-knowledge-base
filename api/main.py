@@ -2,7 +2,8 @@ import json
 import logging
 import os
 import threading
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, redirect_stdout
+import io
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PureWindowsPath
@@ -1186,7 +1187,14 @@ async def lint_endpoint():
     except Exception:
         contradictions = []
 
-    linter.run_lint()
+    # scripts/lint.py 的 run_lint() 会向 stdout print 含 emoji 的进度信息;
+    # Windows 控制台为 GBK 编码,直接 print 会抛 UnicodeEncodeError 导致 500。
+    # API 场景下吞掉这些控制台输出,只保留结构化返回;CLI 直接使用不受影响。
+    # 复用端点已算得的检测结果,避免 run_lint 内部重复 LLM 调用(双倍计费、
+    # 且报告与响应计数可能不一致)。
+    with redirect_stdout(io.StringIO()):
+        linter.run_lint(orphans=orphans, missing=missing_concepts,
+                        contradictions=contradictions)
 
     return {
         "status": "success",

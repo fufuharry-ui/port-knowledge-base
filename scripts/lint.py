@@ -82,36 +82,49 @@ class Linter:
         result = llm_call_json(client, model, system_prompt, context)
         return result.get("contradictions", [])
 
-    def run_lint(self):
+    def run_lint(self, orphans: list | None = None,
+                 missing: list | None = None,
+                 contradictions: list | None = None):
+        """生成 lint 报告。
+
+        三个检测结果可复用调用方已算得的值(如 POST /api/v1/lint 端点
+        在响应里已返回计数),缺省 None 时自行检测,保持 CLI/旧调用方
+        行为不变。复用时不再调用 LLM,避免双倍计费与报告/响应不一致。
+        """
         print("🔍 知识库健康审查 (Lint Workflow) 开始...")
         report_lines = ["# 知识库健康审查报告", f"日期: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}", ""]
-        
-        orphans = self.detect_orphan_pages()
+
+        if orphans is None:
+            orphans = self.detect_orphan_pages()
         report_lines.append(f"## 孤立页面检测 ({len(orphans)} 个)")
         for o in orphans:
             report_lines.append(f"- {o}")
-            
+
         report_lines.append("")
-        
-        missing = self.detect_missing_concepts()
+
+        if missing is None:
+            missing = self.detect_missing_concepts()
         report_lines.append(f"## 概念缺失检测 ({len(missing)} 个)")
         for m in missing:
             report_lines.append(f"- {m}")
-            
+
         report_lines.append("")
-        
-        try:
-            client = get_llm_client()
-            search_model = os.environ.get("SEARCH_MODEL", "gpt-4o")
-            contradictions = self.detect_contradictions(client, search_model)
-            
-            report_lines.append(f"## 矛盾与陈旧检查 ({len(contradictions)} 处)")
-            for c in contradictions:
-                docs_str = ", ".join(c.get("docs", []))
-                report_lines.append(f"- 【冲突文档: {docs_str}】 {c.get('conflict', '')}")
-                
-        except Exception as e:
-            report_lines.append(f"## 矛盾与陈旧检查\nLLM 调用失败: {e}")
+
+        llm_error = None
+        if contradictions is None:
+            try:
+                client = get_llm_client()
+                search_model = os.environ.get("SEARCH_MODEL", "gpt-4o")
+                contradictions = self.detect_contradictions(client, search_model)
+            except Exception as e:
+                llm_error = e
+                contradictions = []
+        report_lines.append(f"## 矛盾与陈旧检查 ({len(contradictions)} 处)")
+        for c in contradictions:
+            docs_str = ", ".join(c.get("docs", []))
+            report_lines.append(f"- 【冲突文档: {docs_str}】 {c.get('conflict', '')}")
+        if llm_error is not None:
+            report_lines.append(f"LLM 调用失败: {llm_error}")
 
         self.wiki_dir.mkdir(exist_ok=True)
         date_str = datetime.now().strftime("%Y%m%d")

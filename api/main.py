@@ -1022,10 +1022,21 @@ def _search_error_message(error: Exception, context: str) -> str:
     return f"⚠️ {QUOTA_MESSAGE}" if is_quota_error(error) else f"⚠️ {context}: {error}"
 
 
-async def search_endpoint(request: SearchQuery):
+def _audit_base(request: Request) -> Path:
+    runtime = _endpoint_runtime(request)
+    return _runtime_base_dir(runtime) if runtime else BASE_DIR
+
+
+def _live_conflicts(request: Request):
+    with audit_context(base=_audit_base(request)):
+        return extract_effective_contradictions(load_contradictions())
+
+
+async def search_endpoint(request: SearchQuery, http_request: Request):
     try:
         client = get_llm_client()
-        answer = search(request.query, client, verbose=False)
+        with audit_context(base=_audit_base(http_request)):
+            answer = search(request.query, client, verbose=False)
         # Extract source doc_ids from answer text
         import re
         source_ids = list({m for m in re.findall(r'\[?(doc_\w+)\]?', answer)})
@@ -1038,7 +1049,7 @@ async def search_endpoint(request: SearchQuery):
 
 # ─── GET /api/v1/search/stream (SSE) ─────────────────────────────────────────
 
-async def search_stream(q: str):
+async def search_stream(q: str, http_request: Request):
     """SSE streaming search endpoint used by the Search page."""
     async def generate():
         try:
@@ -1077,7 +1088,7 @@ async def search_stream(q: str):
             yield {"data": json.dumps({"type": "thought", "step": 3, "message": "✍️ 生成精确回答并注入原文引用..."})}
             try:
                 # Big-Loop #3: 加载已知矛盾,Top 文档间有矛盾 → 回答附 ⚠️ 提示
-                contradictions = extract_effective_contradictions(load_contradictions())
+                contradictions = _live_conflicts(http_request)
                 model = os.environ.get("SEARCH_MODEL", "gpt-4o")
                 for token in layer3_answer_stream(
                     q, top_docs, client, model, index, contradictions=contradictions,
@@ -1095,7 +1106,7 @@ async def search_stream(q: str):
 
 # ─── POST /api/v1/qa (SSE Q&A with thought trace) ────────────────────────────
 
-async def qa_stream(request: QAQuery):
+async def qa_stream(request: QAQuery, http_request: Request):
     """SSE streaming Q&A used by the ChatPanel on /qa page.
     Emits: thought, source, entity, delta, done events.
     """
@@ -1157,7 +1168,7 @@ async def qa_stream(request: QAQuery):
             # Step 6: Stream answer (Big-Loop #5: 真流式透传 token,首 token 立即可见)
             try:
                 # Big-Loop #3: 加载已知矛盾,Top 文档间有矛盾 → 回答附 ⚠️ 提示
-                contradictions = extract_effective_contradictions(load_contradictions())
+                contradictions = _live_conflicts(http_request)
                 for token in layer3_answer_stream(
                     request.query, top_docs, client, model, index,
                     contradictions=contradictions, history=request.history,
@@ -1190,12 +1201,28 @@ async def lint_endpoint():
 # ─── GET/POST /api/v1/consistency (Big-Loop #3: 跨文档一致性稽核) ─────────────
 
 async def consistency_get(request: Request):
-    runtime = _endpoint_runtime(request)
-    base = _runtime_base_dir(runtime) if runtime else BASE_DIR
-    with audit_context(base=base):
+    with audit_context(base=_audit_base(request)):
         report = await asyncio.to_thread(load_contradictions)
         effective = await asyncio.to_thread(extract_effective_contradictions, report)
-    return {**report, "status": "success", "effective_contradictions": effective}
+    checked = report.get("candidates_checked")
+    return {**report, "status": "success", "effective_contradictions": effective,
+            "candidates_checked": checked if type(checked) is int and checked >= 0 else 0}
+
+
+_AUDIT_ERRORS = {
+    "model_quota": "模型服务额度不足，请恢复额度后重试",
+    "llm_configuration": "模型服务不可用，请检查配置后重试",
+    "audit_failed": "稽核失败，请稍后重试",
+}
+
+
+def _audit_error(report):
+    code = report.get("error_code")
+    if code not in _AUDIT_ERRORS:
+        code = "audit_failed"
+    return dict(report, status="error", message=_AUDIT_ERRORS[code], error_code=code,
+                candidates_checked=0, total=0, contradictions=[], effective_contradictions=[],
+                publish_confirmed=False, persisted=False)
 
 
 class ConsistencyRequest(BaseModel):
@@ -1247,6 +1274,8 @@ async def consistency_run(request: Request, body: ConsistencyRequest | None = Bo
     cancelled = threading.Event()
     try:
         report = await asyncio.to_thread(_consistency_worker, _endpoint_runtime(request), body, cancelled)
+        if report.get("status") == "error":
+            return _audit_error(report)
         return {"status": "success", **report}
     except asyncio.CancelledError:
         cancelled.set()
@@ -1256,8 +1285,7 @@ async def consistency_run(request: Request, body: ConsistencyRequest | None = Bo
     except HTTPException:
         raise
     except Exception:
-        return {"status": "error", "error_code": "audit_failed", "total": 0,
-                "contradictions": [], "publish_confirmed": False, "persisted": False}
+        return _audit_error({})
 
 
 # ─── E005 Task 8:lifespan、单实例锁与启动恢复门禁 ────────────────────────────

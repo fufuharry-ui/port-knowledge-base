@@ -55,16 +55,23 @@ def _relations(directory):
         return "kg_corrupt", None
 
     edges = []
-    readable = False
-    for path in directory.glob("*.relations.yaml"):
+    try:
+        paths = [p for p in directory.iterdir() if p.match("*.relations.yaml")]
+    except FileNotFoundError:
+        paths = []
+    except OSError:
+        return "per_doc_corrupt", None
+    if not paths:
+        return "relations_unavailable", None
+    for path in paths:
         try:
             doc = _read(path)
-            if _valid_id(doc["doc_id"]):
-                edges.extend(_edges(doc, "relations", "target_doc_id", doc["doc_id"]))
-                readable = True
-        except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError):
-            continue
-    return ("per_doc_fallback", edges) if readable else ("relations_unavailable", None)
+            if not _valid_id(doc["doc_id"]):
+                raise ValueError
+            edges.extend(_edges(doc, "relations", "target_doc_id", doc["doc_id"]))
+        except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError, RecursionError):
+            return "per_doc_corrupt", None
+    return "per_doc_fallback", edges
 
 
 def _valid_item(item, ids):
@@ -94,11 +101,12 @@ class Linter:
             self.orphans_error = "index_corrupt"
             return []
         linked = set()
-        if ids:
-            source, edges = _relations(self.meta_dir / "relations")
-            if edges is None:
+        source, edges = _relations(self.meta_dir / "relations")
+        if edges is None:
+            if ids or source != "relations_unavailable":
                 self.orphans_error = source
                 return []
+        else:
             self.relations_source = source
             for a, b in edges:
                 if a != b and a in ids and b in ids:

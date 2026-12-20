@@ -334,7 +334,7 @@ def test_provider_isolation_abort_and_timeout(audit_case, status):
     assert r["batch_count"] == model.chat.completions.create.call_count == (2 if fatal else 3)
     assert all(c.kwargs["timeout"] == 7 for c in model.chat.completions.create.call_args_list)
     assert r["failed_pairs"][0]["outcome"] == ("timeout" if status == 408 else "llm_error")
-    assert r["failed_pairs"][0]["retryable"] is not fatal
+    assert r["failed_pairs"][0]["retryable"] is True
     assert "SECRET" not in str(r) and "OPENAI" not in a.main.read_text(encoding="utf-8")
 
 
@@ -426,8 +426,6 @@ def test_publish_fault_and_recover_confirmed_pair_verdicts(audit_case, monkeypat
     assert not r3["persisted"] and not r3["publish_confirmed"] and r3["persistence_error"]
     assert "SECRET" not in str(r3)
     assert r3["disk_state"] == ("unchanged" if failure in ("archive", "main") else "replaced_unverified")
-    if failure == "after_state":
-        return
     assert (a.snapshots / "published_state.yaml").read_bytes() == before
     read = a.mod.load_contradictions()
     assert read["run_id"] == r2["run_id"] and read["publish_confirmed"]
@@ -573,19 +571,215 @@ def test_disk_becomes_unreadable_after_main(audit_case, monkeypatch):
     assert result["disk_state"] == "unreadable" and not result["publish_confirmed"]
 
 
-def test_retry_pending_but_never_a_fatal_batch(audit_case):
+@pytest.mark.parametrize("status", [401, 403, 402, 429])
+def test_manual_recovery_after_fatal_batch(audit_case, status):
     a = audit_case
-    a.seed(4)
+    a.seed(6)
     error = Exception("SECRET")
-    error.status_code = 429
-    error.body = {"error": {"code": "insufficient_quota"}}
-    first = a.mod.run_consistency_check(a.provider(error), "m", batch_size=2)
-    assert_counts(first, "failed", 0, 2, 2, 0)
-    model = a.provider(a.response(a.row("D"), a.row("E", False)))
+    error.status_code = status
+    if status == 429:
+        error.body = {"error": {"code": "insufficient_quota"}}
+    original = a.provider(a.response(a.row(), a.row("C", False)), error)
+    first = a.mod.run_consistency_check(original, "m", batch_size=2)
+    assert_counts(first, "partial", 2, 2, 2, 1)
+    assert original.chat.completions.create.call_count == 2
+    assert all(p["retryable"] for p in first["failed_pairs"])
+    model = a.provider(a.response(*(a.row(b, False) for b in "DEFG")))
     retry = a.mod.run_consistency_check(model, "m", retry_failed_only=True, base_run_id=first["run_id"])
-    assert_counts(retry, "partial", 2, 2, 0, 1)
+    assert_counts(retry, "completed", 6, 0, 0, 1)
+    assert model.chat.completions.create.call_count == 1
     prompt = model.chat.completions.create.call_args.kwargs["messages"][1]["content"]
     assert "doc_B" not in prompt and "doc_C" not in prompt
-    assert "doc_D" in prompt and "doc_E" in prompt
+    assert prompt.count("doc_a=") == 4 and all("doc_b=doc_" + b in prompt for b in "DEFG")
+    assert retry["pair_results"][:2] == first["pair_results"][:2]
     with pytest.raises(a.mod.ConsistencyConflict, match="no_retryable_pairs"):
         a.mod.run_consistency_check(model, "m", retry_failed_only=True, base_run_id=retry["run_id"])
+
+
+@pytest.mark.parametrize("phase", ["after_state", "verify", "before_commit"])
+@pytest.mark.parametrize("crash", [False, True])
+@pytest.mark.parametrize("first", [False, True])
+def test_publication_window_never_propagates_unconfirmed_runs(audit_case, monkeypatch, phase, crash, first):
+    a = audit_case
+    if not first:
+        complete = a.run(a.row(), a.row("C"))
+        previous = a.run(a.row("B", False))
+    state = a.snapshots / "published_state.yaml"
+    write, read = a.mod.durable_write_yaml, Path.read_bytes
+
+    class PowerLoss(BaseException):
+        pass
+
+    def interrupt(*args, **kw):
+        raise PowerLoss() if crash else OSError("simulated failure")
+
+    # Two consecutive failed publications, one false green and one false positive.
+    for hit in (False, True):
+        armed = False
+
+        def fault(path, data, **kw):
+            nonlocal armed
+            write(path, data, **kw)
+            if path == state:
+                if phase == "after_state":
+                    interrupt()
+                armed = True
+
+        def read_fault(path):
+            nonlocal armed
+            if armed and path == state:
+                armed = False
+                interrupt()
+            return read(path)
+
+        with monkeypatch.context() as m:
+            m.setattr(a.mod, "durable_write_yaml", fault)
+            if phase == "verify":
+                m.setattr(Path, "read_bytes", read_fault)
+            if phase == "before_commit":
+                m.setattr(a.mod.Store, "_commit", interrupt, raising=False)
+            if crash:
+                with pytest.raises(PowerLoss):
+                    a.run(a.row("B", hit), a.row("C", hit))
+            else:
+                failed = a.run(a.row("B", hit), a.row("C", hit))
+                assert not failed["persisted"] and not failed["publish_confirmed"]
+                assert failed["effective_contradictions"] == []
+        loaded = a.mod.load_contradictions()
+        assert loaded["disk_state"] == "replaced_unverified"
+        if first:
+            assert not loaded["publish_confirmed"] and not loaded["effective_contradictions"]
+            assert not loaded.get("last_complete_report")
+        else:
+            assert loaded["run_id"] == previous["run_id"]
+            assert loaded["last_complete_report"]["run_id"] == complete["run_id"]
+            assert [x["doc_b"] for x in loaded["effective_contradictions"]] == ["doc_C"]
+    merged = a.run()
+    assert [x["doc_b"] for x in merged["effective_contradictions"]] == ([] if first else ["doc_C"])
+    if not first:
+        assert merged["last_complete_report"]["run_id"] == complete["run_id"]
+        assert any(x["outcome"] == "no_conflict" and x["doc_b"] == "doc_B"
+                   for x in merged["effective_pair_verdicts"].values())
+
+
+@pytest.mark.parametrize("recovery", ["identical", "edited", "deleted"])
+def test_transient_evidence_suspends_only_until_reverified(audit_case, monkeypatch, recovery):
+    a = audit_case
+    original = a.run(a.row(), a.row("C"))
+    read = Path.read_bytes
+    target = a.raw / "doc_B.txt"
+
+    def deny(path):
+        if path == target:
+            raise PermissionError()
+        return read(path)
+
+    with monkeypatch.context() as m:
+        m.setattr(Path, "read_bytes", deny)
+        partial = a.run(a.row("C", False))
+        assert_counts(partial, "partial", 1, 1, 0, 0)
+        assert partial["input_current"] is None
+        assert partial["effective_contradictions"] == a.mod.load_contradictions()["effective_contradictions"] == []
+        assert partial["failed_pairs"][0]["outcome"] == "missing_evidence"
+    if recovery == "edited":
+        target.write_text(target.read_text() + "new tail")
+    if recovery == "deleted":
+        a.index.write_text("documents: [{id: doc_A}, {id: doc_C}]")
+    live = a.mod.load_contradictions()
+    expected = ["doc_B"] if recovery == "identical" else []
+    assert [p["doc_b"] for p in live["effective_contradictions"]] == expected
+    if expected:
+        assert live["last_complete_report"]["input_current"]
+        assert live["effective_contradictions"][0]["verified_run_id"] == original["run_id"]
+    with pytest.raises(a.mod.ConsistencyConflict, match="input_changed"):
+        a.run(retry_failed_only=True, base_run_id=partial["run_id"])
+    assert [p["doc_b"] for p in a.run()["effective_contradictions"]] == expected
+
+
+def test_client_absent_manual_retry_and_evidence_policy(audit_case):
+    a = audit_case
+    a.seed(6)
+    failed = a.mod.run_consistency_check(None, "m", batch_size=2)
+    assert_counts(failed, "failed", 0, 2, 4, 0)
+    assert all(p["retryable"] for p in failed["pair_results"])
+    model = a.provider(a.response(*(a.row(b, False) for b in "BCDEFG")))
+    retry = a.mod.run_consistency_check(model, "m", batch_size=6, retry_failed_only=True,
+                                        base_run_id=failed["run_id"])
+    assert_counts(retry, "completed", 6, 0, 0, 0)
+    path = a.raw / "doc_B.txt"
+    path.unlink()
+    path.mkdir()
+    missing = a.run(*(a.row(b, False) for b in "CDEFG"), batch_size=6)
+    assert missing["failed_pairs"][0]["retryable"] is False
+    with pytest.raises(a.mod.ConsistencyConflict, match="no_retryable_pairs"):
+        a.run(retry_failed_only=True, base_run_id=missing["run_id"])
+
+
+@pytest.mark.parametrize("phase", ["after_state", "before_switch", "after_switch"])
+def test_real_process_exit_at_confirmation_boundary(audit_case, tmp_path, phase):
+    import subprocess
+    a = audit_case
+    complete = a.run(a.row(), a.row("C"))
+    prior = a.run(a.row("B", False))
+    # os._exit bypasses rollback, finally blocks and buffered IO.
+    program = r"""
+import json, os, sys
+from pathlib import Path
+from unittest.mock import MagicMock
+sys.path.insert(0, sys.argv[1])
+import scripts.consistency as c
+phase = sys.argv[2]
+base = Path.cwd()
+write, replace = c.durable_write_yaml, os.replace
+
+def faulty_write(path, data, **kw):
+    write(path, data, **kw)
+    if phase == "after_state" and path.name == "published_state.yaml":
+        os._exit(87)
+
+def boundary(source, target):
+    final = Path(source).name == "publication.ready"
+    if final and phase == "before_switch":
+        os._exit(87)
+    replace(source, target)
+    if final and phase == "after_switch":
+        os._exit(87)
+
+c.durable_write_yaml, os.replace = faulty_write, boundary
+client = MagicMock()
+client.chat.completions.create.return_value.choices[0].message.content = json.dumps({
+    "results": [dict(doc_a="doc_A", doc_b="doc_" + b, has_conflict=False, confidence=1) for b in "BC"]
+})
+with c.audit_context(base=base):
+    c.run_consistency_check(client, "m")
+"""
+    result = subprocess.run([sys.executable, "-I", "-B", "-c", program, _ROOT, phase],
+                            cwd=tmp_path, capture_output=True, timeout=20)
+    assert result.returncode == 87, result.stderr
+    read = a.mod.load_contradictions()
+    if phase == "after_switch":
+        assert read["disk_state"] == "confirmed" and read["run_status"] == "completed"
+        assert read["total"] == 0 and read["run_id"] == read["last_complete_report"]["run_id"]
+        assert not a.run()["effective_contradictions"]
+    else:
+        assert read["disk_state"] == "replaced_unverified"
+        assert read["run_id"] == prior["run_id"]
+        assert read["last_complete_report"]["run_id"] == complete["run_id"]
+        assert [r["doc_b"] for r in a.run()["effective_contradictions"]] == ["doc_C"]
+
+
+def test_committed_switch_cannot_be_reported_as_failed(audit_case, monkeypatch):
+    a = audit_case
+    a.run(a.row(), a.row("C"))
+    commit = a.mod.Store._commit
+
+    def interrupt_after_switch(store, state):
+        commit(store, state)
+        raise OSError("after the final switch")
+
+    monkeypatch.setattr(a.mod.Store, "_commit", interrupt_after_switch)
+    result = a.run(a.row("B", False), a.row("C", False))
+    loaded = a.mod.load_contradictions()
+    assert result["publish_confirmed"] and result["persisted"] and result["durability_warning"]
+    assert result["run_id"] == loaded["run_id"] == loaded["last_complete_report"]["run_id"]
+    assert loaded["publish_confirmed"] and loaded["effective_contradictions"] == []

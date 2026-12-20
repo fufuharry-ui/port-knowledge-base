@@ -103,3 +103,25 @@ def test_implicit_hint_only_projects_live_confirmed_evidence(audit_case):
     with patch("scripts.consistency.load_contradictions", return_value={
             "run_status": "legacy_unverified", "contradictions": _CONTRADICTION}):
         assert _build_contradiction_hint(_top_docs(), None) == ""
+
+
+def test_partial_raw_read_failure_keeps_answer_and_verified_hint(audit_case, monkeypatch):
+    import scripts.search as search
+    from pathlib import Path
+    a = audit_case
+    a.run(a.row(), a.row("C"))
+    original = Path.read_text
+
+    def deny(path, *args, **kwargs):
+        if path == a.raw / "doc_B.txt":
+            raise PermissionError("PRIVATE")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(search, "RAW_DIR", a.raw)
+    monkeypatch.setattr(search, "WIKI_DIR", a.index.parent)
+    monkeypatch.setattr(Path, "read_text", deny)
+    monkeypatch.setattr(search, "llm_call_text_stream", lambda *a, **kw: iter(["local answer"]))
+    answer = search.layer3_answer("q", [{"id": "doc_" + b} for b in "ABC"], object(), "m", {},
+                                   contradictions=[a.row("C")])
+    assert "local answer" in answer and "latency" in answer and "PRIVATE" not in answer
+    assert "[doc_B]" not in answer

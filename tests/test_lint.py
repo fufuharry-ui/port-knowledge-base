@@ -122,3 +122,28 @@ def test_sample_and_independent_io(temp_workspace, monkeypatch):
         error = lint.run_lint(contradictions=[])
     assert not error["persisted"] and error["persistence_error"] and error["log_recorded"]
     assert path.read_text(encoding="utf-8") == body and "SECRET" not in str(error)
+
+
+@pytest.mark.parametrize("empty", [True, False])
+@pytest.mark.parametrize("bad", ["kg", "unreadable", "yaml", "doc", "relations"])
+def test_any_damaged_relation_blocks_orphan_statistics(temp_workspace, empty, bad):
+    lint = Linter(temp_workspace)
+    if empty:
+        (lint.wiki_dir / "index.yaml").write_text("documents: []")
+    rel = lint.meta_dir / "relations"
+    kg = rel / "knowledge_graph.yaml"
+    if bad == "kg":
+        kg.write_text("[")
+    else:
+        kg.unlink()
+        (rel / "A.relations.yaml").write_text("doc_id: A\nrelations: []")
+        path = rel / "B.relations.yaml"
+        if bad == "unreadable":
+            path.mkdir()
+        else:
+            path.write_text({"yaml": "[", "doc": "doc_id: ' '\nrelations: []",
+                             "relations": "doc_id: B\nrelations: [{}]"}[bad])
+    report = lint.run_lint(contradictions=[])
+    assert report["orphans_status"] == "failed" and report["orphans_count"] is None
+    assert report["orphans_error"] == ("kg_corrupt" if bad == "kg" else "per_doc_corrupt")
+    assert "检测失败" in next(lint.wiki_dir.glob("lint_report_*.md")).read_text(encoding="utf-8")

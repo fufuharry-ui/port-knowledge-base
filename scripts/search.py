@@ -490,8 +490,12 @@ def _build_layer3_context(query: str, top_docs: list[dict], index: dict,
             break
         doc_id = doc["id"]
         title = doc.get("title", doc_id)
-        full_text = load_full_text(doc_id)
-        summary = load_summary_full(doc_id)
+        try:
+            full_text = load_full_text(doc_id)
+            summary = load_summary_full(doc_id)
+        except (OSError, UnicodeError):
+            logger.warning("文档证据暂时不可读，跳过该项")
+            continue
 
         sections_info = ""
         if summary.get("sections"):

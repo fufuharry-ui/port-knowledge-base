@@ -2019,3 +2019,88 @@ def test_initial_compile_guard_skips_model_and_writes(audit_case):
         refused(client.post(AUDIT), "compile_in_progress")
     assert not audit_case.main.exists()
     model.chat.completions.create.assert_not_called()
+
+
+@pytest.mark.parametrize("payload,status", [
+    (None, "not_run"), ("contradictions: []\ntotal: 0", "legacy_unverified"),
+    ("[", "corrupt_report"), ("contradictions: []\ntotal: 0\ncandidates_checked: true", "legacy_unverified"),
+])
+def test_p6_compat_get_defaults(audit_case, payload, status):
+    if payload:
+        audit_case.main.parent.mkdir()
+        audit_case.main.write_text(payload)
+    data = client.get(AUDIT).json()
+    assert data["run_status"] == status
+    assert type(data["candidates_checked"]) is int and data["candidates_checked"] == 0
+    assert data["effective_contradictions"] == [] and not data["publish_confirmed"]
+
+
+@pytest.mark.parametrize("case,code", [("quota", "model_quota"), ("configuration", "llm_configuration"),
+                                       ("retry", "llm_configuration"), ("unexpected", "audit_failed")])
+def test_p6_compat_safe_error(audit_case, case, code):
+    a = audit_case
+    prior = a.run(a.row(), a.row("C"))
+    retry_base = a.run(a.row()) if case == "retry" else None
+    exc = RuntimeError("OPENAI_API_KEY https://SECRET C:/private")
+    if case == "quota":
+        exc.status_code = 402
+    with patch("api.main.get_llm_client", side_effect=exc):
+        if case == "unexpected":
+            with patch("api.main.run_consistency_check", side_effect=exc):
+                response = client.post(AUDIT)
+        else:
+            response = retry(retry_base["run_id"]) if retry_base else client.post(AUDIT)
+    data = response.json()
+    assert data["status"] == "error" and data["error_code"] == code
+    assert data["message"] == {"model_quota": "模型服务额度不足，请恢复额度后重试",
+                               "llm_configuration": "模型服务不可用，请检查配置后重试",
+                               "audit_failed": "稽核失败，请稍后重试"}[code]
+    assert not any(v in response.text for v in ("SECRET", "OPENAI_API_KEY", "https://", "C:/private"))
+    assert data["candidates_checked"] == data["total"] == 0
+    assert data["contradictions"] == data["effective_contradictions"] == []
+    assert data["persisted"] is data["publish_confirmed"] is False
+    if case != "unexpected":
+        assert data["last_complete_report"]["run_id"] == prior["run_id"]
+
+
+@pytest.mark.parametrize("status", [401, 402])
+def test_p6_manual_retry_after_service_restored(audit_case, status):
+    a = audit_case
+    a.seed(6)
+    exc = Exception("fatal")
+    exc.status_code = status
+    first = a.mod.run_consistency_check(a.provider(a.response(a.row(), a.row("C", False)), exc),
+                                        "m", batch_size=2)
+    assert (first["judged_count"], first["failed_count"], first["pending_count"]) == (2, 2, 2)
+    provider = a.provider(a.response(*(a.row(b, False) for b in "DEFG")))
+    with patch("api.main.get_llm_client", return_value=provider):
+        result = retry(first["run_id"]).json()
+        assert result["run_status"] == "completed" and result["judged_count"] == 6
+        assert result["total"] == 1 and result["no_conflict_count"] == 5
+        refused(retry(result["run_id"]), "no_retryable_pairs")
+    provider.chat.completions.create.assert_called_once()
+    prompt = provider.chat.completions.create.call_args.kwargs["messages"][1]["content"]
+    assert prompt.count("doc_a=") == 4 and all("doc_b=doc_" + b in prompt for b in "DEFG")
+
+
+def test_p6_same_runtime_audit_for_search_and_streams(audit_case, monkeypatch, tmp_path):
+    import scripts.search as search
+    a = audit_case
+    a.run(a.row(), a.row("C", False))
+    # Module default deliberately has no report. Only the API runtime has the known conflict.
+    monkeypatch.setattr(a.mod, "BASE_DIR", tmp_path / "empty-other-kb")
+    monkeypatch.setattr(search, "INDEX_FILE", a.index)
+    monkeypatch.setattr(search, "RAW_DIR", a.raw)
+    monkeypatch.setattr(search, "WIKI_DIR", a.index.parent)
+    monkeypatch.setattr(search, "GLOBAL_ONTOLOGY_FILE", tmp_path / "unused")
+    docs = [{"id": "doc_A"}, {"id": "doc_B"}]
+    for mod in ("api.main", "scripts.search"):
+        monkeypatch.setattr(mod + ".layer1_filter", lambda *args, **kw: docs)
+        monkeypatch.setattr(mod + ".layer2_score", lambda *args, **kw: docs)
+    monkeypatch.setattr("api.main.get_llm_client", MagicMock())
+    monkeypatch.setattr(search, "llm_call_text_stream", lambda *args, **kw: iter(["local"]))
+    assert client.get(AUDIT).json()["effective_contradictions"][0]["conflict_point"] == "latency"
+    answers = [client.post("/api/v1/search", json={"query": "q"}).text,
+               client.get("/api/v1/search/stream?q=q").text,
+               client.post("/api/v1/qa", json={"query": "q"}).text]
+    assert ["latency" in s for s in answers] == [True, True, True]

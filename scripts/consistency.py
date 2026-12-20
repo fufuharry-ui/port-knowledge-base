@@ -31,7 +31,7 @@ from uuid import uuid4
 
 import yaml
 
-from api.durable_fs import durable_write_yaml
+from api.durable_fs import durable_write_bytes, durable_write_yaml, fsync_parent_directory
 from scripts.model_errors import is_quota_error
 
 # ── 路径常量(测试通过 monkeypatch 隔离) ───────────────────────────
@@ -391,14 +391,14 @@ def detect_contradictions_batch_detailed(
         batch = []
         for row in rows[start:start + batch_size]:
             if not row["pair_evidence_hash"]:
-                row.update(outcome="missing_evidence", error="missing_evidence")
+                row.update(outcome="missing_evidence", error="missing_evidence", retryable=False)
             else:
                 batch.append(row)
         if not batch:
             continue
         if client is None:
             for row in batch:
-                row.update(outcome="llm_error", error=_context().client_error, retryable=False)
+                row.update(outcome="llm_error", error=_context().client_error, retryable=True)
             break
         prompt = "\n\n".join(_describe(p, evidence, i) for i, p in enumerate(batch, 1))
         if metrics is not None:
@@ -411,11 +411,11 @@ def detect_contradictions_batch_detailed(
                 response_format={"type": "json_object"}, extra_body={"enable_thinking": False},
             )
         except Exception as exc:
-            error, retry = _provider_error(exc)
+            error, continue_batches = _provider_error(exc)
             for row in batch:
                 row.update(outcome="timeout" if error == "timeout" else "llm_error",
-                           retryable=retry, error=error)
-            if not retry:
+                           retryable=True, error=error)
+            if not continue_batches:
                 break
             continue
         try:
@@ -529,7 +529,7 @@ def _project(report, live=None):
     eligible = set(live.candidates) if live else None
     hits = []
     for key, row in report.get("effective_pair_verdicts", {}).items():
-        if row["outcome"] != "conflict":
+        if row["outcome"] != "conflict" or (live is None and row.get("source") == "suspended"):
             continue
         a, b = row["doc_a"], row["doc_b"]
         if live is not None:
@@ -585,6 +585,9 @@ def _merge(rows, previous, run_id, timestamp):
                 seq += 1
                 row.update(verified_run_id=run_id, verdict_seq=seq, detected_at=timestamp)
             effective[key] = dict(row, source="current")
+        elif key in old and row["pair_evidence_hash"] is None:
+            # Only a matching live digest may reactivate this last signed verdict.
+            effective[key] = dict(old[key], source="suspended")
         elif (key in old and row["pair_evidence_hash"]
               and row["pair_evidence_hash"] == old[key]["pair_evidence_hash"]):
             effective[key] = dict(old[key], source="carried_forward")
@@ -643,9 +646,52 @@ class Store:
             raise ValueError
         return self.directory / "runs" / (rid + ".yaml")
 
+    @property
+    def decision(self):
+        return self.directory / "publication.json"
+
     def identity(self):
         return tuple(_hash(blob) if blob is not None else None
-                     for blob in map(_optional_bytes, (self.path, self.state)))
+                     for blob in map(_optional_bytes, (self.path, self.state, self.decision)))
+
+    @staticmethod
+    def _record(state, pending=None):
+        record = dict(confirmed=state, pending=pending)
+        return json.dumps(dict(record=record, checksum=_digest(record)), sort_keys=True).encode()
+
+    def _selected(self, main_hash=None):
+        """A prepared publication still selects the previous verified state, even after a crash."""
+        decision = _optional_bytes(self.decision)
+        raw = _optional_bytes(self.state)
+        if decision is None:
+            # Pre-journal snapshots have no independent final confirmation.
+            if raw is not None:
+                raise ValueError
+            return {}, False
+        envelope = json.loads(decision)
+        record = envelope["record"]
+        if _digest(record) != envelope["checksum"]:
+            raise ValueError
+        state, pending = record["confirmed"], record["pending"]
+        if pending is not None:
+            # Accept only the exact old/new files in this window. Never infer
+            # authority from a different run_id or scan the archive directory.
+            if (_hash(raw) if raw is not None else None) not in pending["states"]:
+                raise ValueError
+            if main_hash is not None and main_hash not in pending["mains"]:
+                raise ValueError
+            return state, True
+        if raw is None or yaml.safe_load(raw) != state:
+            raise ValueError
+        if main_hash is not None and main_hash != state["main_report_sha256"]:
+            raise ValueError
+        return state, False
+
+    def _commit(self, state):
+        # All fallible candidate validation precedes this single visibility change.
+        ready = self.directory / "publication.ready"
+        durable_write_bytes(ready, self._record(state))
+        os.replace(ready, self.decision)
 
     def snapshot(self, rid, digest):
         data = self.archive(rid).read_bytes()
@@ -669,42 +715,35 @@ class Store:
         except _READ_ERRORS:
             return dict(available=False, reason="snapshot_unavailable_or_corrupt", run_id=rid)
 
-    def read(self, live=None):
-        """No directory scans. Only a digest-checked state reference selects a run."""
-        raw = _optional_bytes(self.path)
-        if raw is None:
-            return _empty("not_run"), {}
-        main = yaml.safe_load(raw)
-        legacy = not _validate(main)
-        state_raw = _optional_bytes(self.state)
-        if state_raw is None:
-            if legacy:
-                return {**main, "run_status": "legacy_unverified", "publish_confirmed": False,
-                        "persisted": False, "input_current": None, "effective_contradictions": []}, {}
-            raise ValueError
-        state = yaml.safe_load(state_raw)
-        if legacy:
-            raise ValueError
+    def _confirmed(self, state, live, *, pending=False):
         rid = state["confirmed_run_id"]
         digest = state["confirmed_run_sha256"]
         confirmed = self.snapshot(rid, digest)
-        matched = _hash(raw) == state["main_report_sha256"]
-        if matched:
-            if (main["run_id"] != rid or main["run_sha256"] != digest
-                    or any(main[k] != value for k, value in confirmed.items())):
-                raise ValueError
-        else:
-            # A later main file is never authoritative. Its orphan archive may
-            # already be gone. Only the confirmed ID and digest select evidence.
-            if main["run_id"] == rid:
-                raise ValueError
         live = live or _live_inputs(self.base, confirmed)
         _current(confirmed, live)
         confirmed.update(publish_confirmed=True, persisted=True, run_sha256=digest,
-                         disk_state="confirmed" if matched else "replaced_unverified",
+                         disk_state="replaced_unverified" if pending else "confirmed",
                          last_complete_report=self.history(state, live),
                          effective_contradictions=_project(confirmed, live))
-        return confirmed, state
+        return confirmed
+
+    def read(self, live=None):
+        raw = _optional_bytes(self.path)
+        state, pending = self._selected(_hash(raw) if raw is not None else None)
+        if pending:
+            if not state:
+                return dict(_empty("not_run"), disk_state="replaced_unverified"), {}
+            return self._confirmed(state, live, pending=True), state
+        if raw is None and not state:
+            return _empty("not_run"), {}
+        main = yaml.safe_load(raw)
+        if not _validate(main) and not state:
+            return {**main, "run_status": "legacy_unverified", "publish_confirmed": False,
+                    "persisted": False, "input_current": None, "effective_contradictions": []}, {}
+        if (not state or main["run_id"] != state["confirmed_run_id"]
+                or main["run_sha256"] != state["confirmed_run_sha256"]):
+            raise ValueError
+        return self._confirmed(state, live), state
 
     def load(self, live=None):
         try:
@@ -715,7 +754,7 @@ class Store:
     def previous_for_merge(self):
         """A damaged main file cannot erase independent, verified state references."""
         try:
-            state = yaml.safe_load(self.state.read_bytes())
+            state, _ = self._selected()
             prior = self.snapshot(state["confirmed_run_id"], state["confirmed_run_sha256"])
             return prior, state
         except _READ_ERRORS:
@@ -723,7 +762,7 @@ class Store:
 
     def _disk_state(self, before, rid):
         try:
-            if self.identity() == before:
+            if self.identity()[:2] == before[:2]:
                 return "unchanged"
             main = yaml.safe_load(self.path.read_bytes())
             if main["run_id"] != rid or not _validate(main):
@@ -752,16 +791,39 @@ class Store:
                         run_sha256=history["last_complete_run_sha256"])
                    if history["last_complete_run_id"] else None)
             main = dict(report, run_sha256=digest, last_complete_report=ref)
-            durable_write_yaml(self.path, main)
-            main_bytes = self.path.read_bytes()
-            if yaml.safe_load(main_bytes) != main:
-                raise ValueError
+            # Prepare a recovery checkpoint *before* either mutable file changes.
+            # A second interrupted run carries forward the same confirmed base.
+            main_hash = _hash(yaml.dump(main, allow_unicode=True, sort_keys=False).encode())
             new_state = dict(history, confirmed_run_id=rid, confirmed_run_sha256=digest,
-                             main_report_sha256=_hash(main_bytes))
-            durable_write_yaml(self.state, new_state)
-            confirmed, stored = self.read(live)
-            if stored != new_state or confirmed["run_id"] != rid:
+                             main_report_sha256=main_hash)
+            state_hash = _hash(yaml.dump(new_state, allow_unicode=True, sort_keys=False).encode())
+            pending = dict(mains=[before[0], main_hash], states=[before[1], state_hash])
+            original = _optional_bytes(self.state)
+            durable_write_bytes(self.decision, self._record(state, pending))
+            durable_write_yaml(self.path, main)
+            if _hash(self.path.read_bytes()) != main_hash:
                 raise ValueError
+            confirmed = None
+            try:
+                durable_write_yaml(self.state, new_state)
+                if _hash(self.state.read_bytes()) != state_hash or _hash(self.path.read_bytes()) != main_hash:
+                    raise ValueError
+                confirmed = self._confirmed(new_state, live)
+                self._commit(new_state)
+            except Exception:
+                if confirmed is not None and self.decision.read_bytes() == self._record(new_state):
+                    # The verified decision already crossed the atomic commit point.
+                    confirmed["durability_warning"] = "post_commit_error"
+                else:
+                    # Compatibility mirror only. Recovery does not depend on this write.
+                    if original is not None and _optional_bytes(self.state) != original:
+                        durable_write_bytes(self.state, original)
+                    raise
+            try:
+                fsync_parent_directory(self.decision.parent)
+            except OSError:
+                # The atomic switch has already committed. Report durability separately.
+                confirmed["durability_warning"] = "directory_sync_failed"
             return confirmed
         except Exception:
             _current(report, live)
@@ -794,7 +856,7 @@ def _retry_pairs(previous, base_run_id, frozen):
     if previous["index_fingerprint"] != frozen.fingerprint:
         raise ConsistencyConflict("input_changed")
     retry = [(p["doc_a"], p["doc_b"]) for p in previous["pair_results"]
-             if p["outcome"] == "pending" or (p["outcome"] in FAILED and p["retryable"] is True)]
+             if p["outcome"] in {"pending", "llm_error", "timeout", "parse_error"}]
     if not retry:
         raise ConsistencyConflict("no_retryable_pairs")
     return retry
@@ -842,7 +904,7 @@ def run_consistency_check(client, model: str, *, kg_file=None, entity_file=None,
                       last_updated=timestamp, pair_results=rows, verdict_seq=seq,
                       effective_pair_verdicts=effective, **_summary(rows, frozen.error), **metrics,
                       duration_ms=round((time.monotonic() - started) * 1000))
-        report["effective_contradictions"] = _project(report)
+        report["effective_contradictions"] = _project(report, frozen)
         _check_cancel(event)
         with ctx.publish_guard():
             live = _inputs(store.base, model, **options)

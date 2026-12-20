@@ -157,3 +157,51 @@ def isolate_audit_paths(tmp_path, monkeypatch):
     }.items():
         monkeypatch.setattr(mod, name, tmp_path / relative)
     monkeypatch.setattr(logger, "global_logger", logger.ActivityLogger(tmp_path))
+
+
+@pytest.fixture
+def audit_case(tmp_path, monkeypatch):
+    """A star graph with real evidence on disk and a controlled provider boundary."""
+    import json
+    from types import SimpleNamespace
+    import scripts.consistency as mod
+
+    monkeypatch.setenv("RELATE_MODEL", "m")
+    kg = tmp_path / "meta/relations/knowledge_graph.yaml"
+    index = tmp_path / "wiki/index.yaml"
+    raw = tmp_path / "raw"
+    for directory in (kg.parent, index.parent, raw, tmp_path / "meta/ontology"):
+        directory.mkdir(parents=True, exist_ok=True)
+
+    def seed(n=2):
+        ids = ["doc_" + chr(65+i) for i in range(n+1)]
+        index.write_text(yaml.safe_dump({"documents": [
+            dict(id=d, abstract_short=d + " short") for d in ids]}), encoding="utf-8")
+        kg.write_text(yaml.safe_dump({"edges": [
+            dict(source=ids[0], target=d, type="same_topic") for d in ids[1:]]}))
+        for d in ids:
+            (raw / f"{d}.txt").write_text(d * 500)
+        return ids
+
+    def row(b="B", conflict=True):
+        return dict(doc_a="doc_A", doc_b="doc_" + b, has_conflict=conflict,
+                    conflict_point="latency" if conflict else "",
+                    reasoning_chain="10 vs 20" if conflict else "", confidence=0.9)
+
+    def response(*rows):
+        result = MagicMock()
+        result.choices[0].message.content = json.dumps({"results": rows})
+        return result
+
+    def provider(*batches):
+        fake = MagicMock()
+        fake.chat.completions.create.side_effect = list(batches)
+        return fake
+
+    def run(*rows, **options):
+        return mod.run_consistency_check(provider(response(*rows)), "m", **options)
+
+    seed()
+    return SimpleNamespace(mod=mod, seed=seed, index=index, kg=kg, raw=raw, row=row, run=run,
+                           snapshots=tmp_path / ".runtime/consistency-snapshots",
+                           main=mod.CONTRADICTIONS_FILE, provider=provider, response=response)

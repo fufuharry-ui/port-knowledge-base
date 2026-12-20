@@ -69,7 +69,10 @@ const MOCK_ENTITY_GRAPH = {
 };
 
 const MOCK_CONSISTENCY = {
-    status: 'ok', total: 1, candidates_checked: 3,
+    status: 'success', schema_version: 2, run_id: 'demo', run_status: 'completed',
+    persisted: true, publish_confirmed: true, input_current: true,
+    total: 1, conflicts_count: 1, conflict_count: 1, no_conflict_count: 2,
+    candidates_total: 3, candidates_checked: 3, judged_count: 3, failed_count: 0, pending_count: 0,
     last_updated: '2026-07-25T10:05:00',
     contradictions: [
         {
@@ -108,7 +111,7 @@ async function mockAll(page: Page) {
     await page.route('**/api/v1/graph', r => r.fulfill({ json: MOCK_GRAPH }));
     await page.route('**/api/v1/ontology', r => r.fulfill({ json: MOCK_ONTOLOGY }));
     await page.route('**/api/v1/entity-graph*', r => r.fulfill({ json: MOCK_ENTITY_GRAPH }));
-    await page.route('**/api/v1/consistency', r => r.fulfill({ json: MOCK_CONSISTENCY }));
+    await page.route('**/api/v1/consistency', r => r.fulfill({ json: { ...MOCK_CONSISTENCY, effective_contradictions: MOCK_CONSISTENCY.contradictions } }));
     await page.route('**/api/v1/docs/**', r => r.fulfill({ json: MOCK_WIKI_INDEX.documents[0] }));
     await page.route('**/api/v1/search/stream*', r => r.fulfill({
         status: 200, headers: { 'Content-Type': 'text/event-stream' }, body: MOCK_SEARCH_SSE,

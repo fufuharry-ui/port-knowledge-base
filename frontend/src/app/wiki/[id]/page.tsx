@@ -11,7 +11,7 @@ import { useParams } from 'next/navigation';
 import DocHub, { type RelatedDoc, type DocContradiction } from '@/components/DocHub';
 import { Card } from '@/components/ui/Card';
 import { Skeleton, SkeletonText } from '@/components/ui/Skeleton';
-import { API_BASE, type DocMeta } from '@/lib/api';
+import { API_BASE, fetchConsistency, type DocMeta } from '@/lib/api';
 
 interface GraphEdgeLike { source: string; target: string; type?: string; confidence?: number }
 interface GraphNodeLike { id: string; title?: string }
@@ -34,12 +34,14 @@ export default function DocDetailPage() {
         Promise.allSettled([
             fetch(`${API_BASE}/api/v1/docs/${docId}`).then(r => r.ok ? r.json() : Promise.reject(r.status)),
             fetch(`${API_BASE}/api/v1/graph`).then(r => r.ok ? r.json() : Promise.reject(r.status)),
-            fetch(`${API_BASE}/api/v1/consistency`).then(r => r.ok ? r.json() : Promise.reject(r.status)),
+            fetchConsistency(),
         ]).then(([docRes, graphRes, conRes]) => {
             if (cancelled) return;
             if (docRes.status === 'fulfilled' && docRes.value) {
+                setNotFound(false);
                 setDoc(docRes.value as DocMeta);
             } else {
+                setDoc(null);
                 setNotFound(true);
             }
             if (graphRes.status === 'fulfilled') {
@@ -60,11 +62,20 @@ export default function DocDetailPage() {
                     }
                 }
                 setRelatedDocs(related);
+            } else {
+                setRelatedDocs([]);
             }
-            if (conRes.status === 'fulfilled') {
-                const cons = (conRes.value?.contradictions ?? []) as DocContradiction[];
-                setContradictions(cons.filter(c => c.doc_a === docId || c.doc_b === docId));
-            }
+            const report = conRes.status === 'fulfilled' ? conRes.value : null;
+            const trusted = report?.publish_confirmed === true &&
+                ['completed', 'partial', 'failed', 'no_candidates'].includes(report.run_status ?? '');
+            const hits = trusted && Array.isArray(report.effective_contradictions)
+                ? report.effective_contradictions.filter(c => c.doc_a === docId || c.doc_b === docId)
+                : [];
+            setContradictions(hits.map(c => ({
+                ...c,
+                confidence: typeof c.confidence === 'number' && Number.isFinite(c.confidence)
+                    ? c.confidence : undefined,
+            })));
             setLoadedId(docId);
         });
         return () => { cancelled = true; };

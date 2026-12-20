@@ -176,19 +176,91 @@ export interface Contradiction {
     detected_at?: string;
 }
 
-export interface ConsistencyReport {
-    status: string;
+export type AuditState = 'not_run' | 'legacy_unverified' | 'corrupt_report' |
+    'no_candidates' | 'failed' | 'partial' | 'completed';
+
+export interface PairResult extends Contradiction {
+    pair_key: string;
+    outcome: 'conflict' | 'no_conflict' | 'timeout' | 'llm_error' | 'missing_evidence' | 'parse_error' | 'pending';
+    retryable: boolean;
+    error?: string;
+    pair_evidence_hash?: string | null;
+    verified_run_id?: string;
+    verdict_seq?: number;
+    source?: 'current' | 'carried_forward';
+}
+
+export interface AuditRun {
+    schema_version?: number;
+    run_id?: string;
+    run_status?: AuditState;
     total: number;
+    conflicts_count?: number;
+    conflict_count?: number;
+    no_conflict_count?: number;
     candidates_checked?: number;
-    last_updated?: string;
+    candidates_total?: number;
+    judged_count?: number;
+    failed_count?: number;
+    pending_count?: number;
+    last_updated?: string | null;
+    pair_results?: PairResult[];
+    failed_pairs?: PairResult[];
     contradictions: Contradiction[];
-    /** POST 失败时后端返回的错误说明(status === 'error') */
+    effective_contradictions?: Contradiction[];
+    effective_pair_verdicts?: Record<string, PairResult>;
+    persisted?: boolean;
+    publish_confirmed?: boolean;
+    input_current?: boolean | null;
+    input_check_error?: string | null;
+    input_error?: string | null;
+    duration_ms?: number;
+    batch_count?: number;
+    disk_state?: 'unchanged' | 'confirmed' | 'replaced_unverified' | 'unreadable';
+    persistence_error?: string;
+}
+
+export interface ConsistencyReport extends AuditRun {
+    status: string;
+    error_code?: string;
     message?: string;
+    last_complete_report?: (AuditRun & { available: true }) |
+        { available: false; reason: string; run_id: string } | null;
+}
+
+export interface RetryRequest {
+    retry_failed_only?: boolean;
+    base_run_id?: string;
+}
+
+const auditErrors: Record<string, string> = {
+    stale_run: '报告已变化，请刷新后重试',
+    input_changed: '知识库已更新，请重新稽核',
+    no_retryable_pairs: '当前报告无可重试项',
+    legacy_report_not_retryable: '旧版报告不支持定向重试，请重新稽核',
+    corrupt_report: '报告损坏，请重新稽核',
+    consistency_busy: '已有稽核正在进行，请稍后再试',
+    compile_in_progress: '知识库正在编译或删除文档，请稍后重试',
+    recovery_required: COMPILE_ERROR_MESSAGES.recovery_required,
+    model_quota: COMPILE_ERROR_MESSAGES.model_quota,
+    llm_configuration: COMPILE_ERROR_MESSAGES.llm_configuration,
+    timeout: '模型响应超时',
+    authentication: '模型服务认证失败，请联系管理员',
+    llm_error: '模型服务异常',
+    missing_evidence: '文档证据缺失或不可读',
+    parse_error: '模型返回的判定无效',
+    pending: '尚未提交判定',
+    invalid_input: '索引或关系数据不可用',
+    publication_failed: '报告写入或发布确认失败',
+};
+
+export function auditMessage(code?: string | null) {
+    return code && Object.hasOwn(auditErrors, code) ? auditErrors[code] : '稽核未完成，请稍后重试';
 }
 
 // ─── 内部工具 ─────────────────────────────────────────────────────────────────
 
-async function handleResponse<T>(res: Response): Promise<T> {
+async function handleResponse<T>(res: Response, messageForCode = getCompileErrorMessage): Promise<T> {
     let payload: unknown;
     if (typeof res.text === 'function') {
         // 真实 Response:单次消费 body,JSON 解析失败按无 payload 处理
@@ -217,7 +289,7 @@ async function handleResponse<T>(res: Response): Promise<T> {
             : undefined;
         const stableCode = typeof code === 'string' ? code : undefined;
         const message = stableCode
-            ? getCompileErrorMessage(stableCode)
+            ? messageForCode(stableCode)
             : statusMessage(res.status);
         throw new ApiError(message, res.status, stableCode);
     }
@@ -312,14 +384,20 @@ export async function fetchEntityGraph(term: string, depth: number = 1): Promise
     return handleResponse<EntityGraphData>(res);
 }
 
-/** 读取已知矛盾报告(只读 GET,Loop #3) */
-export async function fetchConsistency(): Promise<ConsistencyReport> {
-    const res = await fetch(`${API_BASE}/api/v1/consistency`);
-    return handleResponse<ConsistencyReport>(res);
+/** GET 和普通 POST 保持无额外参数的调用形式。 */
+export async function fetchConsistency(signal?: AbortSignal): Promise<ConsistencyReport> {
+    const url = `${API_BASE}/api/v1/consistency`;
+    const res = await (signal ? fetch(url, { signal }) : fetch(url));
+    return handleResponse<ConsistencyReport>(res, auditMessage);
 }
 
-/** 触发全库一致性稽核(POST,Loop #3)。返回刷新后的报告。 */
-export async function triggerConsistencyCheck(): Promise<ConsistencyReport> {
-    const res = await fetch(`${API_BASE}/api/v1/consistency`, { method: 'POST' });
-    return handleResponse<ConsistencyReport>(res);
+export async function triggerConsistencyCheck(options?: RetryRequest, signal?: AbortSignal): Promise<ConsistencyReport> {
+    const init: RequestInit = { method: 'POST' };
+    if (signal) init.signal = signal;
+    if (options) {
+        init.headers = { 'Content-Type': 'application/json' };
+        init.body = JSON.stringify(options);
+    }
+    const res = await fetch(`${API_BASE}/api/v1/consistency`, init);
+    return handleResponse<ConsistencyReport>(res, auditMessage);
 }

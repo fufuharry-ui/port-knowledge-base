@@ -122,6 +122,7 @@ def test_bdd_run_lint_backward_compatible_without_args(tmp_path, monkeypatch):
     """
     linter = Linter(base_dir=str(tmp_path))
     (tmp_path / "wiki").mkdir(exist_ok=True)
+    (tmp_path / "wiki/index.yaml").write_text("documents: [{id: A}, {id: B}]")
     monkeypatch.setattr(
         "scripts.lint.get_llm_client",
         lambda: (_ for _ in ()).throw(RuntimeError("模拟无 API Key")),
@@ -132,3 +133,14 @@ def test_bdd_run_lint_backward_compatible_without_args(tmp_path, monkeypatch):
     report_path = tmp_path / "wiki" / f"lint_report_{datetime.datetime.now().strftime('%Y%m%d')}.md"
     assert report_path.exists()
     assert "LLM 调用失败" in report_path.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("docs", ["[]", "[{id: A}]"])
+def test_bdd_insufficient_docs_before_key(tmp_path, docs):
+    (tmp_path / "wiki/index.yaml").write_text("documents: " + docs)
+    with patch("scripts.lint.get_llm_client") as init:
+        report = Linter(tmp_path).run_lint()
+    init.assert_not_called()
+    assert report["contradictions_status"] == "skipped_insufficient_docs"
+    if docs == "[]":
+        assert report["orphans_count"] == 0 and report["orphans_status"] == "completed"

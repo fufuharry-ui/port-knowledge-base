@@ -1176,34 +1176,13 @@ async def qa_stream(request: QAQuery):
 # ─── POST /api/v1/lint ────────────────────────────────────────────────────────
 
 async def lint_endpoint():
-    linter = Linter()
-    orphans = linter.detect_orphan_pages()
-    missing_concepts = linter.detect_missing_concepts()
-
-    try:
-        client = get_llm_client()
-        search_model = os.environ.get("SEARCH_MODEL", "gpt-4o")
-        contradictions = linter.detect_contradictions(client, search_model)
-    except Exception:
-        contradictions = []
-
-    # scripts/lint.py 的 run_lint() 会向 stdout print 含 emoji 的进度信息;
-    # Windows 控制台为 GBK 编码,直接 print 会抛 UnicodeEncodeError 导致 500。
-    # API 场景下吞掉这些控制台输出,只保留结构化返回;CLI 直接使用不受影响。
-    # 复用端点已算得的检测结果,避免 run_lint 内部重复 LLM 调用(双倍计费、
-    # 且报告与响应计数可能不一致)。
+    linter = Linter(BASE_DIR)
+    # 保留 GBK 控制台保护，客户端延迟到确认至少两篇文档后初始化。
     with redirect_stdout(io.StringIO()):
-        linter.run_lint(orphans=orphans, missing=missing_concepts,
-                        contradictions=contradictions)
-
-    return {
-        "status": "success",
-        "report": {
-            "orphans_count": len(orphans),
-            "missing_concepts_count": len(missing_concepts),
-            "contradictions_count": len(contradictions),
-        },
-    }
+        report = linter.run_lint(missing=linter.detect_missing_concepts(),
+                                 missing_concepts_status="not_evaluated",
+                                 client_factory=get_llm_client)
+    return {"status": "success", "report": report}
 
 
 # ─── GET/POST /api/v1/consistency (Big-Loop #3: 跨文档一致性稽核) ─────────────

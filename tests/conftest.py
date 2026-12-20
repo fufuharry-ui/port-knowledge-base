@@ -142,3 +142,18 @@ def patch_consistency_paths(project_dir, monkeypatch):
 @pytest.fixture()
 def mock_llm_client():
     return MagicMock()
+
+
+@pytest.fixture(autouse=True)
+def isolate_audit_paths(tmp_path, monkeypatch):
+    """Default paths for API, CLI hints and runtime snapshots stay inside each test."""
+    import scripts.consistency as mod
+    import scripts.logger as logger
+
+    for name, relative in {
+        "BASE_DIR": ".", "WIKI_DIR": "wiki", "RAW_DIR": "raw", "META_DIR": "meta",
+        "INDEX_FILE": "wiki/index.yaml", "CONSISTENCY_DIR": "meta/consistency",
+        "CONTRADICTIONS_FILE": "meta/consistency/contradictions.yaml",
+    }.items():
+        monkeypatch.setattr(mod, name, tmp_path / relative)
+    monkeypatch.setattr(logger, "global_logger", logger.ActivityLogger(tmp_path))

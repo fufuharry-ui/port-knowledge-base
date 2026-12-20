@@ -1832,3 +1832,17 @@ def test_safe_upload_name_normalizes_windows_separators_on_posix(monkeypatch):
     assert api_mod._safe_upload_name("C:\\fakepath\\report.pdf") == "report.pdf"
     assert api_mod._safe_upload_name("/tmp/upload/report.txt") == "report.txt"
     assert api_mod._safe_upload_name("..\\sub\\report.md") == "report.md"
+
+
+def test_lint_truthful_api(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "wiki/index.yaml").write_text("documents: [{id: A}, {id: B}]")
+    with patch("api.main.get_llm_client", side_effect=RuntimeError("https://SECRET OPENAI_API_KEY")):
+        response = client.post("/api/v1/lint")
+    data = response.json()
+    assert data["status"] == "success"
+    r = data["report"]
+    assert r["orphans_status"] == r["contradictions_status"] == "failed"
+    assert r["missing_concepts_status"] == "not_evaluated"
+    assert r["persisted"] and r["log_recorded"] and r["contradictions_error"]
+    assert "SECRET" not in response.text and "OPENAI" not in response.text

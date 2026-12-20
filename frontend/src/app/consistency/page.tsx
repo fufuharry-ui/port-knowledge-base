@@ -191,7 +191,8 @@ export default function ConsistencyPage() {
             {loading && <Card className="p-6"><SkeletonText lines={4} /></Card>}
             {!loading && report && !verified && (
                 <Card className="p-5 text-sm">
-                    {state === 'not_run' ? '尚未稽核' : state === 'legacy_unverified' ? '旧版报告，尚未验证，请重新稽核'
+                    {report.disk_state === 'replaced_unverified' ? '最新写入未确认，暂无已确认报告，请重新稽核'
+                        : state === 'not_run' ? '尚未稽核' : state === 'legacy_unverified' ? '旧版报告，尚未验证，请重新稽核'
                         : state === 'corrupt_report' ? '报告损坏，请重新稽核' : '报告未确认，请重新稽核'}
                 </Card>
             )}

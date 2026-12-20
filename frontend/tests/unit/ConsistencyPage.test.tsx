@@ -85,3 +85,30 @@ test('null freshness and damaged historical archive are explicit', async () => {
     expect(await screen.findByText(/时效未验证/)).toBeVisible();
     expect(screen.getByText(/历史完整报告不可用/)).toBeVisible();
 });
+
+
+test.each(['authentication', 'model_quota', 'llm_configuration'])('manual recovery for %s', async error => {
+    const failed = { ...clean, run_status: 'failed', judged_count: 0, failed_count: 2,
+        failed_pairs: ['B', 'C'].map(doc_b => ({
+            doc_a: 'A', doc_b, pair_key: doc_b, outcome: 'llm_error', error, retryable: true,
+        })) } as api.ConsistencyReport;
+    jest.spyOn(api, 'fetchConsistency').mockResolvedValue(failed);
+    const post = jest.spyOn(api, 'triggerConsistencyCheck').mockResolvedValue(clean);
+    render(<ConsistencyPage />);
+    const retry = await screen.findByRole('button', { name: '仅重试失败项' });
+    expect(retry).toBeEnabled();
+    fireEvent.click(retry);
+    expect(await screen.findByText(/知识库内一致/)).toBeVisible();
+    expect(post).toHaveBeenCalledWith({ retry_failed_only: true, base_run_id: 'R1' }, expect.anything());
+});
+
+test('first unconfirmed write remains a warning without fictional history', async () => {
+    jest.spyOn(api, 'fetchConsistency').mockResolvedValue({
+        ...clean, persisted: false, publish_confirmed: false, disk_state: 'replaced_unverified',
+        run_status: 'not_run', candidates_checked: 0,
+    });
+    const { container } = render(<ConsistencyPage />);
+    expect(await screen.findByText(/最新写入未确认/)).toBeVisible();
+    expect(screen.queryByText(/历史完整报告|知识库内一致/)).toBeNull();
+    expect(container.querySelector('.text-success')).toBeNull();
+});

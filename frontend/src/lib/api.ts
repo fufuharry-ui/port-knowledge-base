@@ -187,7 +187,7 @@ export interface PairResult extends Contradiction {
     pair_evidence_hash?: string | null;
     verified_run_id?: string;
     verdict_seq?: number;
-    source?: 'current' | 'carried_forward';
+    source?: 'current' | 'carried_forward' | 'suspended';
 }
 
 export interface AuditRun {

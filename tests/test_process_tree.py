@@ -5,10 +5,14 @@
 """
 from __future__ import annotations
 
+import json
 import os
 import signal
+import shutil
 import subprocess
 import sys
+from dataclasses import asdict
+from pathlib import Path
 from unittest.mock import Mock
 
 import psutil
@@ -37,7 +41,7 @@ HELPER_PARENT_CODE = (
 )
 
 
-def _spawn_helper_tree(tmp_path):
+def _spawn_helper_tree(tmp_path, extra_creationflags=0):
     """以 spawn 同等机制启动 父进程→子进程 辅助树,返回 (popen, identity, child_pid)。"""
     creationflags = subprocess.CREATE_NEW_PROCESS_GROUP if IS_WINDOWS else 0
     popen = subprocess.Popen(
@@ -47,7 +51,7 @@ def _spawn_helper_tree(tmp_path):
         stderr=subprocess.PIPE,
         text=True,
         cwd=str(tmp_path),
-        creationflags=creationflags,
+        creationflags=creationflags | extra_creationflags,
         start_new_session=not IS_WINDOWS,
     )
     child_pid = int(popen.stdout.readline().strip())
@@ -191,6 +195,50 @@ def test_spawn_compile_process_records_identity_and_failed_exit(tmp_path):
     assert result.returncode not in (0, None)
 
 
+@pytest.mark.skipif(not IS_WINDOWS, reason="Windows API hard interruption")
+def test_unregistered_compiler_exits_without_writing_when_its_parent_dies(tmp_path):
+    repo = Path(__file__).resolve().parents[1]
+    shutil.copytree(repo / "scripts", tmp_path / "scripts", ignore=shutil.ignore_patterns("__pycache__"))
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    meta = raw / "doc_1.meta.yaml"
+    meta.write_bytes(b"id: doc_1\nstatus: raw\n")
+    (raw / "doc_1.txt").write_text("test", encoding="utf8")
+    before = meta.read_bytes()
+    parent = subprocess.Popen(
+        [
+            sys.executable, "-c",
+            "import os,sys,time\n"
+            "from pathlib import Path\n"
+            "from api.process_tree import spawn_compile_process\n"
+            "worker = spawn_compile_process(Path(sys.argv[1]), 'doc_1', os.environ)\n"
+            "print(worker.popen.pid, flush=True)\n"
+            "time.sleep(60)",
+            str(tmp_path),
+        ],
+        cwd=repo,
+        env={**os.environ, "OPENAI_API_KEY": "local-test", "OPENAI_BASE_URL": "http://127.0.0.1:1/v1"},
+        creationflags=subprocess.CREATE_NO_WINDOW if IS_WINDOWS else 0,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    worker = None
+    try:
+        worker = psutil.Process(int(parent.stdout.readline().strip()))
+        parent.kill()  # API dies between spawn and the durable RUNNING transition.
+        parent.wait(timeout=5)
+        worker.wait(timeout=5)
+        assert meta.read_bytes() == before
+        assert not (tmp_path / "wiki").exists()
+    finally:
+        parent.kill()
+        parent.wait(timeout=5)
+        parent.stdout.close()
+        if worker is not None and worker.is_running():
+            worker.kill()
+            worker.wait(timeout=5)
+
+
 def test_wait_for_process_completed():
     popen = subprocess.Popen(
         [sys.executable, "-c", "print('ok')"],
@@ -256,6 +304,7 @@ def test_terminate_reports_survivors_and_kills_descendants_before_root(monkeypat
     root = _matching_fake(identity, children=[child], log=log)
 
     monkeypatch.setattr(psutil, "Process", lambda pid: {root_pid: root, child_pid: child}[pid])
+    monkeypatch.setattr("api.process_tree._send_windows_break", Mock())
     monkeypatch.setattr(psutil, "wait_procs", lambda procs, timeout=None: ([], list(procs)))
 
     result = terminate_process_tree(identity, grace_seconds=1)
@@ -287,6 +336,43 @@ def test_verify_and_terminate_real_process_tree(tmp_path):
         _deadline_assert_gone(popen.pid, child_pid)
     finally:
         _cleanup_pids(child_pid, popen.pid)
+        popen.stdout.close()
+        popen.stderr.close()
+
+
+@pytest.mark.skipif(not IS_WINDOWS, reason="Windows console control events")
+@pytest.mark.parametrize("restart_flags", ["DETACHED_PROCESS", "CREATE_NO_WINDOW"])
+def test_restart_terminates_live_tree_without_a_shared_console(tmp_path, restart_flags):
+    popen, identity, child_pid = _spawn_helper_tree(
+        tmp_path, extra_creationflags=subprocess.CREATE_NO_WINDOW
+    )
+    child = psutil.Process(child_pid)
+    try:
+        # Exercise both a detached restart and a new hidden console after service restart.
+        recovery = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import ctypes,json,sys\n"
+                "from api.process_tree import ProcessIdentity,terminate_process_tree\n"
+                "assert not ctypes.windll.kernel32.GetConsoleWindow()\n"
+                "result = terminate_process_tree(ProcessIdentity(**json.loads(sys.argv[1])), 1)\n"
+                "assert result.status == 'terminated', result",
+                json.dumps(asdict(identity)),
+            ],
+            cwd=Path(__file__).resolve().parents[1],
+            creationflags=getattr(subprocess, restart_flags),
+            capture_output=True,
+            timeout=25,
+        )
+        assert recovery.returncode == 0, recovery.stderr.decode(errors="replace")
+        _deadline_assert_gone(popen.pid, child_pid)
+    finally:
+        if child.is_running():
+            child.kill()
+            child.wait(timeout=5)
+        popen.kill()
+        popen.wait(timeout=5)
         popen.stdout.close()
         popen.stderr.close()
 

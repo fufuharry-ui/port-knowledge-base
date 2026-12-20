@@ -35,6 +35,8 @@ from typing import Literal, Mapping
 
 import yaml
 
+from scripts.model_errors import QUOTA_CODES
+
 from api.compile_transactions import (
     ERROR_CODE_INTERRUPTED,
     ManifestIntegrityError,
@@ -80,6 +82,7 @@ logger = logging.getLogger(__name__)
 COMPILE_EXECUTION_LOCK = threading.Lock()
 
 CompileErrorCode = Literal[
+    "model_quota",
     "llm_configuration",
     "service_unavailable",
     "timeout",
@@ -135,6 +138,10 @@ def sanitize_compile_error(text: str, limit: int = MAX_ERROR_MESSAGE) -> str:
 
 def classify_compile_error(text: str) -> CompileErrorCode:
     value = str(text or "").lower()
+    if any(marker in value for marker in QUOTA_CODES) or re.search(
+        r"\b(?:error code|http(?: status)?)[:\s]+402\b", value
+    ):
+        return "model_quota"
     if any(token in value for token in (
         "openai_api_key", "api key", "api_key", "unauthorized", "invalid key",
         "authentication", "请安装 openai", "no module named 'openai'",
@@ -571,6 +578,9 @@ def _execute_scheduled_job(
         return
 
     try:
+        # Only a durable RUNNING manifest permits the child to touch business data.
+        spawned.popen.stdin.write("1")
+        spawned.popen.stdin.flush()
         result = wait_for_process(spawned, timeout_seconds)
     except Exception as exc:
         logger.error("wait_for_process failed for job %s: %s", manifest.job_id, exc)

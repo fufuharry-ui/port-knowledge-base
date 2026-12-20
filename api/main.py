@@ -42,6 +42,7 @@ from api.upload_intake import (
     stage_upload,
 )
 from scripts.doc_admin import bind_doc_compile_job, read_doc_meta
+from scripts.model_errors import QUOTA_MESSAGE, is_quota_error
 from scripts.ingest import PARSERS, IngestParseError, get_file_hash, prepare_ingest
 from scripts.search import (
     search, get_llm_client, layer1_filter, layer2_score, layer3_answer,
@@ -1014,6 +1015,10 @@ async def ingest_document(
 
 # ─── POST /api/v1/search (sync JSON) ─────────────────────────────────────────
 
+def _search_error_message(error: Exception, context: str) -> str:
+    return f"⚠️ {QUOTA_MESSAGE}" if is_quota_error(error) else f"⚠️ {context}: {error}"
+
+
 async def search_endpoint(request: SearchQuery):
     try:
         client = get_llm_client()
@@ -1026,7 +1031,7 @@ async def search_endpoint(request: SearchQuery):
         sources = [{"doc_id": sid, "title": id_to_title.get(sid)} for sid in source_ids]
         return {"answer": answer, "sources": sources}
     except Exception as e:
-        return {"answer": f"⚠️ 搜索服务暂时不可用: {e}", "sources": []}
+        return {"answer": _search_error_message(e, "搜索服务暂时不可用"), "sources": []}
 
 # ─── GET /api/v1/search/stream (SSE) ─────────────────────────────────────────
 
@@ -1052,7 +1057,9 @@ async def search_stream(q: str):
             # Layer 2
             try:
                 top_docs = layer2_score(q, candidates, client, os.environ.get("SEARCH_MODEL", "gpt-4o"), top_k=5)
-            except Exception:
+            except Exception as exc:
+                if is_quota_error(exc):
+                    raise
                 top_docs = candidates[:3]
 
             # Emit sources as delta header
@@ -1074,11 +1081,11 @@ async def search_stream(q: str):
                 ):
                     yield {"data": json.dumps({"delta": token})}
             except Exception as e:
-                yield {"data": json.dumps({"delta": f"\n\n⚠️ 生成回答时出错: {e}"})}
+                yield {"data": json.dumps({"delta": "\n\n" + _search_error_message(e, "生成回答时出错")})}
 
             yield {"data": "[DONE]"}
         except Exception as e:
-            yield {"data": json.dumps({"delta": f"⚠️ 检索失败: {e}"})}
+            yield {"data": json.dumps({"delta": _search_error_message(e, "检索失败")})}
             yield {"data": "[DONE]"}
 
     return EventSourceResponse(generate())
@@ -1124,7 +1131,9 @@ async def qa_stream(request: QAQuery):
             yield {"data": json.dumps({"type": "thought", "step": 2, "message": f"🧠 LLM 精选候选文档 ({len(candidates)} → Top-5)..."})}
             try:
                 top_docs = layer2_score(request.query, candidates, client, model, top_k=5)
-            except Exception:
+            except Exception as exc:
+                if is_quota_error(exc):
+                    raise
                 top_docs = candidates[:3]
 
             # Step 3: Emit sources
@@ -1153,12 +1162,12 @@ async def qa_stream(request: QAQuery):
                     if token:
                         yield {"data": json.dumps({"type": "delta", "text": token})}
             except Exception as e:
-                yield {"data": json.dumps({"type": "delta", "text": f"\n\n⚠️ 生成回答失败: {e}"})}
+                yield {"data": json.dumps({"type": "delta", "text": "\n\n" + _search_error_message(e, "生成回答失败")})}
 
             yield {"data": json.dumps({"type": "done"})}
 
         except Exception as e:
-            yield {"data": json.dumps({"type": "delta", "text": f"⚠️ 服务异常: {e}"})}
+            yield {"data": json.dumps({"type": "delta", "text": _search_error_message(e, "服务异常")})}
             yield {"data": json.dumps({"type": "done"})}
 
     return EventSourceResponse(generate())

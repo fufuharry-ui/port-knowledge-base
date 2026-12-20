@@ -20,11 +20,28 @@ scripts/compile.py — LLM 编译脚本
 import json
 import os
 import sys
+
+# Transaction workers must receive the parent's permission after RUNNING is durable.
+# At parent death the private pipe reaches EOF, including before this module starts.
+if __name__ == "__main__" and "pkb_compile_start_pipe" in sys._xoptions:
+    if sys.stdin.buffer.read(1) != b"1":
+        raise SystemExit(1)
+
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
 import yaml
+
+if __package__:
+    from . import relate
+    from .model_errors import is_quota_error
+    from .ontology import merge_ontology_nodes
+else:  # python scripts/compile.py <doc_id>
+    import relate
+    from model_errors import is_quota_error
+    from ontology import merge_ontology_nodes
 
 # ─── 路径配置 ───────────────────────────────────────────────────────────────
 
@@ -65,7 +82,8 @@ def get_llm_client():
             "OPENAI_API_KEY=sk-..."
         )
     base_url = os.environ.get("OPENAI_BASE_URL")
-    return OpenAI(api_key=api_key, **({"base_url": base_url} if base_url else {}))
+    # Application retry loop below owns the budget (including structured 429 decisions).
+    return OpenAI(api_key=api_key, base_url=base_url, max_retries=0)
 
 
 def llm_call(client, model: str, system: str, user: str,
@@ -83,13 +101,10 @@ def llm_call(client, model: str, system: str, user: str,
                 temperature=0.2,
             )
             return json.loads(resp.choices[0].message.content)
-        except json.JSONDecodeError:
-            print(f"  [WARN] JSON 解析失败，重试 {attempt+1}/{retries}...")
-            time.sleep(5 * (attempt + 1))
         except Exception as e:
-            if attempt == retries - 1:
+            if is_quota_error(e) or attempt == retries - 1:
                 raise
-            print(f"  [WARN] API 错误: {e}，重试 {attempt+1}/{retries}...")
+            print(f"  [WARN] {type(e).__name__}，准备重试 {attempt+1}/{retries}...")
             time.sleep(5 * (attempt + 1))
     raise RuntimeError("LLM 调用失败，已达最大重试次数")
 
@@ -223,7 +238,6 @@ def _update_global_ontology(new_nodes: list):
     with open(GLOBAL_ONTOLOGY_FILE, "r", encoding="utf-8") as f:
         data = yaml.safe_load(f) or {}
 
-    from scripts.ontology import merge_ontology_nodes
     tree = data.setdefault("ontology_tree", [])
     added = merge_ontology_nodes(tree, new_nodes)
 
@@ -262,6 +276,7 @@ def update_index(doc_id: str, meta: dict, summary: dict, ontology: dict):
     with open(INDEX_FILE, "w", encoding="utf-8") as f:
         yaml.dump(index, f, allow_unicode=True, sort_keys=False)
     print(f"  [OK] 索引已更新，当前共 {len(index['documents'])} 篇文档")
+    return index
 
 
 # ─── 辅助函数 ────────────────────────────────────────────────────────────────
@@ -299,8 +314,17 @@ def get_raw_doc_ids(filter_status: str = "raw") -> list[str]:
 
 # ─── 核心编译流程 ────────────────────────────────────────────────────────────
 
+@contextmanager
+def timed_step(stage):
+    start = time.perf_counter()
+    try:
+        yield
+    finally:
+        print(f"  [TIME] {stage} {time.perf_counter() - start:.3f}s")
+
+
 def compile_doc(doc_id: str, client, compile_model: str,
-                ontology_model: str) -> bool:
+                ontology_model: str, *, relate_model: str | None = None) -> bool:
     """编译单个文档，返回是否成功"""
     print(f"\n{'='*50}")
     print(f"[COMPILE] 开始编译: {doc_id}")
@@ -319,40 +343,26 @@ def compile_doc(doc_id: str, client, compile_model: str,
     _update_meta_status(doc_id, "compiling")
 
     try:
-        # Step A
-        summary = compile_summary(client, doc_id, text, compile_model)
-        # Step B
-        ontology = compile_ontology(client, doc_id, text, summary, ontology_model)
-        # Step C
-        update_index(doc_id, meta, summary, ontology)
-        # Step D — 触发关系检测
-        print("  [Step D] 触发关系检测...")
-        _run_relate(doc_id)
+        with timed_step("A summary"):
+            summary = compile_summary(client, doc_id, text, compile_model)
+        with timed_step("B ontology"):
+            ontology = compile_ontology(client, doc_id, text, summary, ontology_model)
+        with timed_step("C index"):
+            index = update_index(doc_id, meta, summary, ontology)
+        with timed_step("D relations"):
+            if relate_model is None:
+                relate_model = os.environ.get("RELATE_MODEL", "gpt-4o")
+            relate.relate_doc(doc_id, client, relate_model, index=index, summary=summary)
 
         _update_meta_status(doc_id, "compiled")
         print(f"[DONE] {doc_id} 编译完成 ✅")
         return True
 
     except Exception as e:
-        print(f"[ERROR] {doc_id} 编译失败: {e}")
-        _update_meta_status(doc_id, "error", str(e))
+        diagnostic = "insufficient_quota" if is_quota_error(e) else str(e)
+        print(f"[ERROR] {doc_id} 编译失败: {diagnostic}")
+        _update_meta_status(doc_id, "error", diagnostic)
         return False
-
-
-def _run_relate(doc_id: str):
-    """调用 relate.py 进行关系检测（子进程方式，避免循环依赖）"""
-    import subprocess
-    relate_script = Path(__file__).parent / "relate.py"
-    result = subprocess.run(
-        [sys.executable, str(relate_script), doc_id],
-        capture_output=True, text=True
-    )
-    if result.returncode != 0:
-        print(f"  [WARN] 关系检测失败: {result.stderr[:200]}")
-    else:
-        # 打印 relate.py 的输出
-        for line in result.stdout.strip().splitlines():
-            print(f"  {line}")
 
 
 # ─── 入口 ────────────────────────────────────────────────────────────────────
@@ -384,7 +394,9 @@ def main():
     print(f"✅ 编译完成: 成功 {success} 篇，失败 {failed} 篇")
     if failed:
         print("💡 失败文档可通过 python scripts/compile.py <doc_id> 单独重试")
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

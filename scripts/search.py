@@ -21,6 +21,11 @@ from pathlib import Path
 
 import yaml
 
+if __package__:
+    from .model_errors import is_quota_error
+else:
+    from model_errors import is_quota_error
+
 BASE_DIR = Path(__file__).parent.parent
 RAW_DIR = BASE_DIR / "raw"
 WIKI_DIR = BASE_DIR / "wiki"
@@ -47,7 +52,7 @@ def get_llm_client():
     if not api_key:
         raise RuntimeError("未找到 OPENAI_API_KEY，请在 .env 中配置。")
     base_url = os.environ.get("OPENAI_BASE_URL")
-    return OpenAI(api_key=api_key, **({"base_url": base_url} if base_url else {}))
+    return OpenAI(api_key=api_key, max_retries=0, **({"base_url": base_url} if base_url else {}))
 
 
 def llm_call_text(client, model, system, user, retries=3):
@@ -62,7 +67,7 @@ def llm_call_text(client, model, system, user, retries=3):
             )
             return resp.choices[0].message.content.strip()
         except Exception as e:
-            if attempt == retries - 1:
+            if is_quota_error(e) or attempt == retries - 1:
                 raise
             time.sleep(5 * (attempt + 1))
 
@@ -96,6 +101,8 @@ def llm_call_text_stream(client, model, system, user, retries=3, enable_thinking
                     yield content
             return  # 流式成功完成
         except Exception as e:
+            if is_quota_error(e):
+                raise
             last_err = e
             if attempt < retries - 1:
                 time.sleep(5 * (attempt + 1))
@@ -115,7 +122,7 @@ def llm_call_json(client, model, system, user, retries=3, enable_thinking=True):
             )
             return json.loads(resp.choices[0].message.content)
         except Exception as e:
-            if attempt == retries - 1:
+            if is_quota_error(e) or attempt == retries - 1:
                 raise
             time.sleep(5 * (attempt + 1))
 

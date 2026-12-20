@@ -878,6 +878,7 @@ ERROR_CODE_ROLLBACK_FAILED = "rollback_failed"
 #: 文档终态公开错误码合同(设计 §20.1 与前端 DocumentCompileErrorCode);
 #: 内部原因码(如 running_transition_failed)绝不直接进入 meta error_code。
 PUBLIC_DOC_ERROR_CODES = frozenset({
+    "model_quota",
     "llm_configuration",
     "service_unavailable",
     "timeout",

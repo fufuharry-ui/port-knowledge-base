@@ -133,13 +133,14 @@ def spawn_compile_process(
       终止并回收后重抛,绝不留存不可跟踪的编译进程。
     """
     base_dir = Path(base_dir)
-    argv = [sys.executable, "-m", "scripts.compile", doc_id]
+    # The interpreter option leaves the business argv and recorded fingerprint intact.
+    argv = [sys.executable, "-X", "pkb_compile_start_pipe", "-m", "scripts.compile", doc_id]
     creationflags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
     popen = subprocess.Popen(
         argv,
         cwd=str(base_dir),
         env=dict(env) if env is not None else None,
-        stdin=subprocess.DEVNULL,
+        stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -330,10 +331,25 @@ def terminate_process_tree(
     return TerminationResult(status=STATUS_TERMINATED)
 
 
+def _send_windows_break(pid: int) -> None:
+    """Only request a console event. CPython 3.12 os.kill can forcibly kill the
+    root when event delivery fails, before our descendant-first kill phase."""
+    import ctypes
+    from ctypes import wintypes
+
+    generate = ctypes.WinDLL("kernel32", use_last_error=True).GenerateConsoleCtrlEvent
+    generate.argtypes = (wintypes.DWORD, wintypes.DWORD)
+    generate.restype = wintypes.BOOL
+    if not generate(signal.CTRL_BREAK_EVENT, pid):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
 def _cooperative_terminate(root: psutil.Process, identity: ProcessIdentity) -> None:
     try:
         if os.name == "nt" and hasattr(signal, "CTRL_BREAK_EVENT"):
-            root.send_signal(signal.CTRL_BREAK_EVENT)
+            # PID 0 broadcasts to the caller's console. Address only the live root.
+            if root.pid > 0 and root.is_running():
+                _send_windows_break(root.pid)
         elif os.name != "nt":
             # 根进程刚通过五要素身份验证: 信号必须发向活根进程的实际进程组
             # (os.getpgid(root.pid)),绝不发向记录 pgid——记录值可能损坏

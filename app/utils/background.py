@@ -43,6 +43,8 @@ def compile_then_relate(doc_id: str, base_dir: Path, settings=None) -> None:
         relate_mod.RELATIONS_DIR = base_dir / "meta" / "relations"
         relate_mod.INDEX_FILE = base_dir / "wiki" / "index.yaml"
         relate_mod.KG_FILE = base_dir / "meta" / "relations" / "knowledge_graph.yaml"
+        relate_mod.ONTOLOGY_DIR = base_dir / "meta" / "ontology"
+        relate_mod.ENTITY_RELATIONS_FILE = relate_mod.ONTOLOGY_DIR / "entity_relations.yaml"
 
         # ── 2. 初始化 LLM 客户端 ───────────────────────────────────────────────
         client = compile_mod.get_llm_client()
@@ -57,22 +59,16 @@ def compile_then_relate(doc_id: str, base_dir: Path, settings=None) -> None:
             os.environ.get("RELATE_MODEL", "qwen-plus")
         )
 
-        # ── 3. LLM 编译（摘要 + 本体 + 索引更新）──────────────────────────────
+        # ── 3. 编译及关系检测共用同一客户端 ─────────────────────────────────────
         logger.info("[BG] 开始编译 %s", doc_id)
-        success = compile_mod.compile_doc(doc_id, client, compile_model, ontology_model)
+        success = compile_mod.compile_doc(doc_id, client, compile_model, ontology_model,
+                                          relate_model=relate_model)
 
         if not success:
-            logger.warning("[BG] 编译失败 %s，跳过关系检测", doc_id)
+            logger.warning("[BG] 编译失败 %s", doc_id)
             return
 
-        # ── 4. 关系检测 + 图谱更新 ────────────────────────────────────────────
-        logger.info("[BG] 开始关系检测 %s", doc_id)
-        relate_client = relate_mod.get_llm_client()
-        relations = relate_mod.detect_relations(doc_id, relate_client, relate_model)
-        relate_mod.write_relations(doc_id, relations)
-        relate_mod.update_kg(doc_id, relations)
-
-        logger.info("[BG] 完成 %s: %d 条关系", doc_id, len(relations))
+        logger.info("[BG] 完成 %s", doc_id)
 
     except Exception as exc:  # pylint: disable=broad-except
         logger.error("[BG] 后台任务异常 doc_id=%s: %s", doc_id, exc, exc_info=True)

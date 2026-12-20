@@ -16,6 +16,11 @@ from datetime import datetime, timezone, timedelta
 from pathlib import Path
 import yaml
 
+if __package__:
+    from .model_errors import is_quota_error
+else:  # python scripts/relate.py <doc_id>
+    from model_errors import is_quota_error
+
 BASE_DIR = Path(__file__).parent.parent
 WIKI_DIR = BASE_DIR / "wiki"
 RELATIONS_DIR = BASE_DIR / "meta" / "relations"
@@ -52,7 +57,7 @@ def get_llm_client():
     if not api_key:
         raise RuntimeError("未找到 OPENAI_API_KEY，请在 .env 中配置。")
     base_url = os.environ.get("OPENAI_BASE_URL")
-    return OpenAI(api_key=api_key, **({"base_url": base_url} if base_url else {}))
+    return OpenAI(api_key=api_key, base_url=base_url, max_retries=0)
 
 
 def llm_call(client, model, system, user, retries=3):
@@ -67,7 +72,7 @@ def llm_call(client, model, system, user, retries=3):
             )
             return json.loads(resp.choices[0].message.content)
         except Exception as e:
-            if attempt == retries - 1:
+            if is_quota_error(e) or attempt == retries - 1:
                 raise
             time.sleep(5 * (attempt + 1))
 
@@ -93,9 +98,11 @@ RELATE_SYSTEM = """你是一个知识图谱工程师，识别文档间的语义�
 输出严格 JSON: {"relations": [{"target_doc_id": "...", "type": "...", "confidence": 0.85, "evidence": "..."}]}"""
 
 
-def detect_relations(doc_id, client, model):
-    index = load_index()
-    summary = load_summary(doc_id)
+def detect_relations(doc_id, client, model, *, index=None, summary=None):
+    if index is None:
+        index = load_index()
+    if summary is None:
+        summary = load_summary(doc_id)
     if not summary:
         return []
 
@@ -104,6 +111,8 @@ def detect_relations(doc_id, client, model):
         return []
 
     max_compare = int(os.environ.get("RELATE_MAX_COMPARE", "50"))
+    if max_compare <= 0:
+        return []
     new_terms = set(summary.get("writing_style", {}).get("key_terminology", {}).keys())
 
     def overlap(d):
@@ -174,19 +183,23 @@ ENTITY_SYSTEM = """你是一个领域本体工程师，识别**同一文档内�
 严格 JSON: {"relations": [{"source": "术语A", "target": "术语B", "type": "depends_on", "confidence": 0.85, "evidence": "证据(30字内)"}]}"""
 
 
-def extract_entity_relations(doc_id, client, model):
+def extract_entity_relations(doc_id, client, model, *, index=None, summary=None):
     """抽取某文档术语间的实体级关系,合并写入 entity_relations.yaml。"""
-    summary = load_summary(doc_id)
+    if summary is None:
+        summary = load_summary(doc_id)
     if not summary:
         return []
-    index = load_index()
+    if index is None:
+        index = load_index()
     # 取该文档的本体术语(从 index 条目)
     terms = []
     for d in index.get("documents", []):
         if d["id"] == doc_id:
-            terms = d.get("ontology_terms", [])
+            terms = list(dict.fromkeys(d.get("ontology_terms", [])))
             break
     if len(terms) < 2:
+        if ENTITY_RELATIONS_FILE.exists():
+            _merge_entity_relations(doc_id, [])
         return []  # 不足两个术语,无关系可抽
 
     user = (
@@ -253,6 +266,19 @@ def recommend(doc_id):
         print(f"  │   └─ {r.get('evidence','')}")
 
 
+def relate_doc(doc_id, client, model, *, index=None, summary=None):
+    """Run both kinds of relation detection using one document/index snapshot."""
+    print(f"\n[RELATE] {doc_id}")
+    if index is None:
+        index = load_index()
+    if summary is None:
+        summary = load_summary(doc_id)
+    rels = detect_relations(doc_id, client, model, index=index, summary=summary)
+    write_relations(doc_id, rels)
+    update_kg(doc_id, rels)
+    extract_entity_relations(doc_id, client, model, index=index, summary=summary)
+
+
 def main():
     if len(sys.argv) < 2:
         print("用法: python scripts/relate.py <doc_id>")
@@ -274,12 +300,7 @@ def main():
     client = get_llm_client()
 
     for doc_id in targets:
-        print(f"\n[RELATE] {doc_id}")
-        rels = detect_relations(doc_id, client, model)
-        write_relations(doc_id, rels)
-        update_kg(doc_id, rels)
-        # Big-Loop #2: 实体级关系抽取
-        extract_entity_relations(doc_id, client, model)
+        relate_doc(doc_id, client, model)
     print("\n✅ 关系检测完成")
 
 

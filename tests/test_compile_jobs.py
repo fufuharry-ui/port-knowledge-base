@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import io
 import threading
 import time
 
@@ -167,6 +168,7 @@ class FakePopen:
 
     def __init__(self, pid=FAKE_PID):
         self.pid = pid
+        self.stdin = io.StringIO()
         self.returncode = 0
         self.communicate_calls = 0
         self.wait_calls = 0
@@ -518,6 +520,22 @@ def test_run_compile_task_records_deadline_and_process_identity(
         f"scripts.compile|{manifest.doc_id}"
     )
     assert running.failure["original_code"] == "timeout"
+
+
+def test_start_permit_requires_a_durable_running_manifest(tmp_path, monkeypatch):
+    manifest, _ = scheduled_transaction(tmp_path)
+    spawned = install_fake_process(monkeypatch, tmp_path, manifest.doc_id)
+    permits = []
+
+    def record_permit(value):
+        durable = load_manifest(manifest.job_dir)
+        permits.append((value, durable.state, durable.process.pid))
+
+    monkeypatch.setattr(spawned.popen.stdin, "write", record_permit)
+    run_compile_task(
+        manifest.job_id, tmp_path, runtime_config(tmp_path), ServiceReadiness()
+    )
+    assert permits == [("1", RUNNING, spawned.identity.pid)]
 
 
 # ---------------------------------------------------------------------------

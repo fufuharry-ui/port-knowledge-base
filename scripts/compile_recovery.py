@@ -24,6 +24,19 @@ import re
 import sys
 from pathlib import Path
 
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import portalocker
+
+from api.publish_binding import (
+    EXTERNAL, INTENT, LOCAL, PublishError, bootstrap_intent, entries, evaluate_library_mode,
+    local_binding, present, require, token,
+)
+from api.publish_store import verify_static
+from api.publish_transactions import (
+    ManifestV2, load_any_manifest, recover_library, verify_terminal,
+)
 from api.compile_jobs import sanitize_compile_error
 from api.compile_transactions import (
     ACTIVE_STATES,
@@ -36,7 +49,7 @@ from api.compile_transactions import (
     recover_transaction,
     verify_terminal_transaction,
 )
-from api.runtime_guard import ApiInstanceLock, load_compile_runtime_config
+from api.runtime_guard import library_locks, load_compile_runtime_config
 
 SUBCOMMANDS = ("inspect", "verify", "recover", "cleanup-terminal")
 
@@ -79,15 +92,15 @@ def build_parser() -> argparse.ArgumentParser:
 def _api_lock_held(config) -> bool:
     """探测实例锁是否被其他进程持有;锁文件不存在时不创建,保持只读。"""
     path = Path(config.instance_lock_path)
-    if not path.exists():
-        return False
-    lock = ApiInstanceLock(path)
     try:
-        lock.acquire()
-    except Exception:
+        with path.open("rb") as handle:
+            portalocker.lock(handle, portalocker.LOCK_EX | portalocker.LOCK_NB)
+            portalocker.unlock(handle)
+            return False
+    except FileNotFoundError:
+        return False
+    except (OSError, portalocker.exceptions.LockException):
         return True
-    lock.release()
-    return False
 
 
 def _resolve_job_dir(config, job_id: str) -> Path | None:
@@ -98,8 +111,6 @@ def _resolve_job_dir(config, job_id: str) -> Path | None:
 
 
 def _cmd_inspect(base_dir: Path, config) -> int:
-    print(f"base_dir: {base_dir}")
-    print(f"api_instance_lock_held: {_api_lock_held(config)}")
     exit_code = 0
     job_dirs = list_transaction_dirs(config)
     if not job_dirs:
@@ -138,7 +149,6 @@ def _cmd_inspect(base_dir: Path, config) -> int:
 
 
 def _cmd_verify(base_dir: Path, config, job_id: str) -> int:
-    print(f"api_instance_lock_held: {_api_lock_held(config)}")
     job_dir = _resolve_job_dir(config, job_id)
     if job_dir is None:
         print(f"unknown or unsafe job_id: {sanitize_compile_error(job_id)}")
@@ -167,61 +177,23 @@ def _cmd_verify(base_dir: Path, config, job_id: str) -> int:
     return 1
 
 
-def _acquire_instance_lock(config) -> ApiInstanceLock | None:
-    lock = ApiInstanceLock(config.instance_lock_path)
-    try:
-        lock.acquire()
-    except Exception:
-        print(
-            "api_instance_lock is held by another process; "
-            "refusing to mutate transactions"
-        )
-        return None
-    return lock
-
-
 def _cmd_recover(base_dir: Path, config, job_id: str) -> int:
     job_dir = _resolve_job_dir(config, job_id)
     if job_dir is None:
         print(f"unknown or unsafe job_id: {sanitize_compile_error(job_id)}")
         return 1
-    lock = _acquire_instance_lock(config)
-    if lock is None:
+    other_active = []
+    for other_dir in list_transaction_dirs(config):
+        other = load_manifest(other_dir)
+        if other.state in ACTIVE_STATES and other.job_id != job_id:
+            other_active.append(other.job_id)
+    if other_active:
+        print("refusing to recover: other active transactions: " + ", ".join(other_active))
         return 1
-    try:
-        # Codex R3 P1-2: 恢复目标前重扫全部事务目录——存在其他活动事务
-        # (目标自身除外)时拒绝恢复: 另一事务的遗留编译进程可能仍在写共享
-        # 产物,此时回滚会与残留写入交错;绝不猜测恢复顺序。其他目录的
-        # Manifest 不可读同样失败关闭(无法证明无其他活动事务)。
-        other_active: list[str] = []
-        for other_dir in list_transaction_dirs(config):
-            try:
-                other = load_manifest(other_dir)
-            except ManifestIntegrityError:
-                print(
-                    f"refusing to recover {job_dir.name}: another transaction "
-                    "manifest is unreadable; run inspect and resolve it first"
-                )
-                return 1
-            if other.state in ACTIVE_STATES and other.job_id != job_id:
-                other_active.append(other.job_id)
-        if other_active:
-            print(
-                f"refusing to recover {job_dir.name}: other active "
-                "transactions exist: "
-                + ", ".join(sorted(other_active))
-                + "; run inspect and recover them first"
-            )
-            return 1
-        result = recover_transaction(
-            base_dir,
-            config,
-            job_dir,
-            reason_code=ERROR_CODE_INTERRUPTED,
-            reason_message="manual offline recovery",
-        )
-    finally:
-        lock.release()
+    result = recover_transaction(
+        base_dir, config, job_dir, reason_code=ERROR_CODE_INTERRUPTED,
+        reason_message="manual offline recovery",
+    )
     if result.blocked:
         print(
             f"transaction {result.job_id}: recovery blocked: "
@@ -236,13 +208,7 @@ def _cmd_recover(base_dir: Path, config, job_id: str) -> int:
 
 
 def _cmd_cleanup_terminal(base_dir: Path, config) -> int:
-    lock = _acquire_instance_lock(config)
-    if lock is None:
-        return 1
-    try:
-        report = cleanup_terminal_transactions(base_dir, config)
-    finally:
-        lock.release()
+    report = cleanup_terminal_transactions(base_dir, config)
     for job_id in report.cleaned:
         print(f"cleaned: {job_id}")
     for job_id in report.kept:
@@ -254,23 +220,75 @@ def _cmd_cleanup_terminal(base_dir: Path, config) -> int:
     return 1 if report.blockers else 0
 
 
+def _readonly(base, cfg, job_id):
+    print(f"api_instance_lock_held: {_api_lock_held(cfg)}")
+    t = cfg.transaction_dir
+    if present(base / INTENT):
+        intent = bootstrap_intent(base, t)
+        print("bootstrap:", intent["bootstrap_job_id"], intent["phase"])
+    if present(base / LOCAL):
+        op = local_binding(base).get("rebind_intent")
+        if op:
+            print("rebind:", op["operation_id"], op["phase"])
+    mode = evaluate_library_mode(base, cfg)
+    print("library_mode:", mode)
+    if mode == "v1":
+        return _cmd_verify(base, cfg, job_id) if job_id else _cmd_inspect(base, cfg)
+    found = False
+    for folder in entries(t) if t.is_dir() else []:
+        if folder.name == EXTERNAL:
+            continue
+        if folder.name.startswith(".staging-v2-") and not present(folder / "manifest.yaml"):
+            print("bootstrap staging incomplete")
+            return 1
+        m = load_any_manifest(folder)
+        require(isinstance(m, ManifestV2))
+        if job_id and job_id != m.job_id:
+            continue
+        found = True
+        print(f"transaction {m.job_id}: schema_version=2 state={m.state} kind={m.kind}")
+        if m.state == "COMMITTED" and not m.cleanup_verified:
+            print("pending COMMITTED recovery")
+        if job_id:
+            verify_terminal(base, t, folder, m)
+            print("verified")
+            return 0
+    if mode != "v2_active" or job_id or found:
+        return 1
+    verify_static(base)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    base_dir = Path(args.base_dir).resolve()
-    config = load_compile_runtime_config(base_dir)
     try:
-        if args.command == "inspect":
-            return _cmd_inspect(base_dir, config)
-        if args.command == "verify":
-            return _cmd_verify(base_dir, config, args.job_id)
-        if args.command == "recover":
-            return _cmd_recover(base_dir, config, args.job_id)
-        if args.command == "cleanup-terminal":
-            return _cmd_cleanup_terminal(base_dir, config)
+        base = Path(args.base_dir).absolute()
+        cfg = load_compile_runtime_config(base)
+        job_id = getattr(args, "job_id", None)
+        if job_id is not None and not token(job_id):
+            print("unsafe job_id")
+            return 1
+        if args.command in ("inspect", "verify"):
+            return _readonly(base, cfg, job_id)
+        t = cfg.transaction_dir
+        with library_locks(base, t):
+            mode = evaluate_library_mode(base, cfg)
+            if mode == "v1":
+                if job_id:
+                    return _cmd_recover(base, cfg, job_id)
+                return _cmd_cleanup_terminal(base, cfg)
+            if job_id:
+                if mode == "v2_initializing":
+                    require(bootstrap_intent(base, t)["bootstrap_job_id"] == job_id, "wrong_job")
+                else:
+                    require(any(load_any_manifest(p).job_id == job_id
+                                for p in entries(t) if p.is_dir()), "unknown_job")
+            print("library_mode:", recover_library(base, cfg, terminal_only=not job_id))
+            return 0
     except Exception as exc:
-        print(f"error: {sanitize_compile_error(exc)}")
+        code = str(exc) if isinstance(exc, PublishError) else "lock_config_or_integrity_error"
+        print(f"refusing command: {code}")
         return 1
-    return 1
 
 
 if __name__ == "__main__":

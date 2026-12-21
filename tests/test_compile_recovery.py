@@ -2135,3 +2135,50 @@ def test_rollback_upload_reentry_after_mid_rollback_crash(tmp_path):
         tmp_path, load_manifest(manifest.job_dir)
     )
     assert verification.ok is True, verification.failures
+
+
+@pytest.mark.parametrize("kind", ["idle", "held", "gone", "unreadable"])
+def test_inspect_never_opens_lock_in_create_mode(tmp_path, monkeypatch, capsys, kind):
+    from api.runtime_guard import ApiInstanceLock
+    path = tmp_path / ".runtime/api-instance.lock"
+    path.parent.mkdir()
+    path.touch()
+    lock = ApiInstanceLock(path)
+    if kind == "held":
+        lock.acquire()
+    try:
+        def forbidden(*args, **kwargs):
+            pytest.fail("read-only command attempted acquire")
+        monkeypatch.setattr(ApiInstanceLock, "acquire", forbidden)
+        if kind == "gone":
+            path.unlink()
+        if kind == "unreadable":
+            path.unlink()
+            path.mkdir()
+        assert cli_main(["inspect", "--base-dir", str(tmp_path)]) == 0
+        assert f"api_instance_lock_held: {kind in ('held', 'unreadable')}" in capsys.readouterr().out
+        assert path.exists() == (kind != "gone")
+    finally:
+        lock.release()
+
+
+def test_invalid_configuration_sanitized_and_no_locks(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("COMPILE_TIMEOUT_SECONDS", "private-value")
+    assert cli_main(["inspect", "--base-dir", str(tmp_path)]) != 0
+    assert "private-value" not in capsys.readouterr().out
+    assert not list(tmp_path.iterdir())
+
+
+def test_cli_can_recover_intent_before_manifest(tmp_path, monkeypatch, capsys):
+    from test_publish_bootstrap_and_recovery import setup_library, crash_after, start, Crash
+    from api.publish_binding import INTENT, read
+    setup_library(tmp_path)
+    with monkeypatch.context() as mp:
+        crash_after(mp, "intent-intent_recorded")
+        with pytest.raises(Crash):
+            start(tmp_path)
+    job = read(tmp_path / INTENT)["bootstrap_job_id"]
+    assert cli_main(["inspect", "--base-dir", str(tmp_path)]) != 0
+    assert job in capsys.readouterr().out
+    assert cli_main(["recover", job, "--base-dir", str(tmp_path)]) == 0
+    assert not (tmp_path / INTENT).exists()

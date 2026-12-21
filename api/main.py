@@ -146,7 +146,23 @@ class _SearchEnvironment(ChainMap):
 
 
 class _SearchOS:
-    environ = _SearchEnvironment(os.environ)
+    _override = None
+
+    @property
+    def environ(self):
+        if self._override is not None:
+            return self._override
+        return _SearchEnvironment(os.environ)
+
+    # Keep explicit replacements local to the search proxy. Removing an
+    # override must resume live lookup, even if os.environ itself changed.
+    @environ.setter
+    def environ(self, mapping):
+        self._override = mapping
+
+    @environ.deleter
+    def environ(self):
+        self._override = None
 
     def __getattr__(self, key):
         return getattr(os, key)

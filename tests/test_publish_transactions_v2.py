@@ -175,3 +175,19 @@ def test_existing_seed_never_replaced(tmp_path):
     with pytest.raises(PublishError):
         tx.publish_seed(root, seed)
     assert path.read_bytes() == b"damage"
+
+
+@pytest.mark.parametrize("command", [
+    ["-m", "scripts.compile"], ["scripts/compile.py"],
+    [r"C:\kb\scripts\compile.py"], ["-m", "scripts.relate"],
+])
+@pytest.mark.parametrize("doc_id", [None, "doc_A"])
+def test_p6_orphan_with_tail_flags(tmp_path, monkeypatch, command, doc_id):
+    tx = engine()
+    args = ["python", *command, "doc_A", "--force", "--tag", "batch"]
+    proc = SimpleNamespace(cmdline=lambda: args, cwd=lambda: str(tmp_path / "raw/.."))
+    monkeypatch.setattr(tx.psutil, "process_iter", lambda: [proc])
+    tx.scan_orphans(tmp_path, "doc_A2")
+    tx.scan_orphans(tmp_path / "another", doc_id)
+    with pytest.raises(PublishError, match="orphan_compiler"):
+        tx.scan_orphans(tmp_path, doc_id)

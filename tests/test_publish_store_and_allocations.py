@@ -232,3 +232,27 @@ def test_static_proof_requires_independent_history_receipts_and_all_objects(tmp_
     else:
         with pytest.raises(PublishError):
             s.verify_static(base)
+
+
+def indexless_library(base, statuses):
+    legacy(base, statuses)
+    (base / "wiki/index.yaml").unlink()
+
+
+@pytest.mark.parametrize("statuses", [(), ("raw",)], ids=["empty", "raw-only"])
+def test_p6_indexless_view_matches_until_index_changes(tmp_path, statuses):
+    from api.publish_transactions import bootstrap
+
+    indexless_library(tmp_path, statuses)
+    result = bootstrap(tmp_path, seed_mode="empty")
+    assert result["status"] == "v2_active"
+    assert result["documents"] == len(statuses) and result["active"] == 0
+    index = tmp_path / "wiki/index.yaml"
+    assert not index.exists()
+    verify = store().verify_legacy_view_matches_published
+    assert verify(tmp_path) == "matched"
+
+    index.write_bytes(b"documents: [")
+    assert verify(tmp_path) == "diverged"
+    put(index, {"documents": [{"id": "a", "abstract_short": "new entry"}]})
+    assert verify(tmp_path) == "diverged"

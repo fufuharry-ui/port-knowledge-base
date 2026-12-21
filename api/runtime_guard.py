@@ -145,7 +145,8 @@ def load_compile_runtime_config(
     - 非法值抛出命名对应环境变量的 ValueError。
     """
     base_dir = Path(base_dir)
-    env = {**_file_config(base_dir), **os.environ, **(env or {})}
+    source = os.environ if env is None else env
+    env = {**_file_config(base_dir), **source}
 
     runtime_root = base_dir / ".runtime"
 

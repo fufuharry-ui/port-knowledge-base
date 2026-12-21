@@ -169,7 +169,7 @@ def test_terminal_exclusive_crash_windows(tmp_path, kind, monkeypatch):
             start(tmp_path)
     receipt, = (tmp_path / RECEIPTS / "terminal").iterdir()
     temp = receipt.with_name(("unknown" if kind == "unknown" else receipt.name) + ".x.tmp")
-    temp.write_bytes(b"torn")
+    temp.write_bytes(b"allocated_ids: [")  # An incomplete YAML document, not a scalar.
     old, inode = receipt.read_bytes(), receipt.stat().st_ino
     if kind == "only_tmp":
         receipt.unlink()
@@ -278,3 +278,36 @@ def test_abort_does_not_remove_unowned_empty_directory(tmp_path, monkeypatch):
     with pytest.raises(PublishError):
         resume(tmp_path)
     assert extra.is_dir()
+
+
+@pytest.mark.parametrize("conflict", [None, "generation_sha256", "state", "job_id", "scalar"])
+def test_p6_receipt_checks_every_coexisting_tmp_before_cleanup(tmp_path, monkeypatch, conflict):
+    setup_library(tmp_path)
+    with monkeypatch.context() as mp:
+        crash_after(mp, "receipt")
+        with pytest.raises(Crash):
+            start(tmp_path)
+    receipt, = (tmp_path / RECEIPTS / "terminal").iterdir()
+    original = receipt.read_bytes()
+    inode = receipt.stat().st_ino
+    same = receipt.with_suffix(".yaml.a.tmp")
+    same.write_bytes(original)
+    torn = receipt.with_suffix(".yaml.b.tmp")
+    torn.write_bytes(b"allocated_ids: [")
+    if conflict:
+        conflicting = receipt.with_suffix(".yaml.z.tmp")
+        if conflict == "scalar":
+            conflicting.write_bytes(b"torn")  # Valid YAML, but not the expected receipt.
+        else:
+            row = read(receipt)
+            row[conflict] = {"generation_sha256": "0" * 64, "state": "ROLLED_BACK",
+                             "job_id": "other"}[conflict]
+            put(conflicting, row)
+        before = snapshot(tmp_path)
+        with pytest.raises(PublishError, match="^receipt_tmp_conflict$"):
+            resume(tmp_path)
+        assert snapshot(tmp_path) == before
+    else:
+        assert resume(tmp_path) == "v2_active"
+        assert not same.exists() and not torn.exists()
+    assert receipt.read_bytes() == original and receipt.stat().st_ino == inode

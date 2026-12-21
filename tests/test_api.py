@@ -2341,3 +2341,56 @@ def test_rf03a_startup_mixed_residue_preserves_staging_and_releases_locks(tmp_pa
         _run_lifespan(create_app(base_dir=tmp_path, allow_path_override=True))
     with library_locks(tmp_path, cfg.transaction_dir):
         assert snapshot(tmp_path) == before
+
+
+@pytest.mark.parametrize("statuses", [(), ("raw",)], ids=["empty", "raw-only"])
+def test_p6_indexless_api_allows_search_and_audit_until_drift(tmp_path, statuses, monkeypatch):
+    from api.publish_transactions import bootstrap
+    import scripts.search as search_module
+    from test_publish_store_and_allocations import indexless_library, put
+
+    indexless_library(tmp_path, statuses)
+    assert bootstrap(tmp_path, seed_mode="empty")["status"] == "v2_active"
+    index = tmp_path / "wiki/index.yaml"
+    monkeypatch.setattr(search_module, "INDEX_FILE", index)
+    with TestClient(create_app(base_dir=tmp_path, allow_path_override=True)) as tc, \
+            patch("api.main.get_llm_client", return_value=object()):
+        assert tc.get(AUDIT).status_code == 200
+        audit = tc.post(AUDIT)
+        search = tc.post("/api/v1/search", json={"query": "test"})
+        assert (audit.status_code, search.status_code) == (200, 200)
+        assert "知识库索引为空" in search.json()["answer"]
+        assert not index.exists()
+        put(index, {"documents": [{"id": "a", "abstract_short": "new entry"}]})
+        assert tc.get(AUDIT).json()["input_current"] is False
+        refused(tc.post(AUDIT), "legacy_view_diverged_from_published")
+        refused(tc.post("/api/v1/search", json={"query": "test"}),
+                "legacy_view_diverged_from_published")
+
+
+def test_p6_search_environment_tracks_replaced_mapping(monkeypatch):
+    import os
+    import scripts.search as search_module
+
+    replacement = {"SEARCH_MODEL": "local-p6"}
+    monkeypatch.setattr(os, "environ", replacement)
+    current_model = search_module.os.environ.get("SEARCH_MODEL")
+    assert current_model == "local-p6"
+    search_module.os.environ.setdefault("COMPILE_TIMEOUT_SECONDS", "999")
+    assert "COMPILE_TIMEOUT_SECONDS" not in replacement
+    search_module.os.environ.setdefault("RELATE_MODEL", "local-audit")
+    assert replacement["RELATE_MODEL"] == "local-audit"
+
+
+def test_p6_search_environment_override_restores_dynamic_lookup(monkeypatch):
+    import os
+    import scripts.search as search_module
+
+    host = {"SEARCH_MODEL": "host"}
+    monkeypatch.setattr(os, "environ", host)
+    with patch("scripts.search.os.environ", {"SEARCH_MODEL": "override"}):
+        assert search_module.os.environ["SEARCH_MODEL"] == "override"
+        assert os.environ is host and host["SEARCH_MODEL"] == "host"
+    monkeypatch.setattr(os, "environ", {"SEARCH_MODEL": "next"})
+    current_model = search_module.os.environ.get("SEARCH_MODEL")
+    assert current_model == "next"

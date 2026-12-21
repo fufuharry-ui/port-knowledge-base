@@ -517,7 +517,8 @@ def _legacy_views(base):
     require(set(published) == {"documents", "pairs"} and
             all(isinstance(v, dict) for v in published.values()), "invalid_view")
     try:
-        index = read(base / "wiki/index.yaml")
+        index_path = base / "wiki/index.yaml"
+        index = read(index_path) if present(index_path) else {"documents": []}
         live = _view_identity(index, base / "raw",
                               _graph(base / "meta/relations/knowledge_graph.yaml"),
                               _graph(base / "meta/ontology/entity_relations.yaml"))

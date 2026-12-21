@@ -14,7 +14,7 @@ from api import compile_transactions as v1, durable_fs as fs, process_tree as pr
 from api import publish_store as store
 from api.publish_binding import (
     INTENT, LOCAL, EXTERNAL, PublishError, bootstrap_intent, canonical, digest_ok,
-    entries, evaluate_library_mode, external_binding, local_binding, present, read, require,
+    entries, evaluate_library_mode, external_binding, local_binding, parse_yaml, present, read, require,
     token,
 )
 from api.runtime_guard import library_locks, load_compile_runtime_config, realpath_norm, redirected
@@ -151,20 +151,21 @@ def scan_orphans(base, doc_id=None):
         for proc in psutil.process_iter():
             try:
                 try:
-                    fp = processes.command_fingerprint(proc.cmdline() or [])
+                    cmdline = proc.cmdline() or []
+                    fp = processes.command_fingerprint(cmdline)
                 except psutil.AccessDenied:
                     # Protected system tasks may deny command lines even to administrators.
                     if proc.name().lower() in ("", "registry", "memcompression", "lsaiso.exe",
                                                "system", "system idle process"):
                         continue
                     raise
-                script, _, doc = fp.rpartition("|")
+                script = fp.partition("|")[0].replace("\\", "/")
                 probe = processes.ProcessIdentity(0, 0, "", str(base),
-                    "scripts.compile|" + (doc_id or doc), 0, "")
+                    "scripts.compile|" + (doc_id or fp.rpartition("|")[2]), 0, "")
+                compiler = (script in ("scripts.compile", "scripts.relate", "scripts/compile.py")
+                            or script.endswith("/scripts/compile.py"))
                 if (processes._is_recorded_tree_fingerprint(probe, fp) or
-                        ((not doc_id or doc == doc_id) and
-                         (script.replace("\\", "/").endswith("scripts/compile.py")
-                          or script == "scripts.relate"))):
+                        (compiler and (not doc_id or doc_id in cmdline[1:]))):
                     require(realpath_norm(proc.cwd()) != realpath_norm(base), "orphan_compiler")
             except psutil.NoSuchProcess:
                 continue
@@ -334,6 +335,19 @@ def _settle(base, t, folder, m):
     exists = present(dest)
     if exists:
         require(read(dest) == row, "receipt_mismatch")
+        # Check every sibling before deleting any. A parsed scalar is also
+        # conflicting evidence, even though it isn't a receipt mapping.
+        for temp in temps:
+            payload = temp.read_bytes()
+            if not payload.strip():
+                continue
+            try:
+                candidate = parse_yaml(payload)
+            except PublishError as exc:
+                if str(exc) == "invalid_yaml":
+                    continue  # torn write
+                raise PublishError("receipt_tmp_conflict") from exc
+            require(candidate == row, "receipt_tmp_conflict")
     else:
         require(not m.receipt_persisted and not m.cleanup_verified, "receipt_missing")
     for p in temps:

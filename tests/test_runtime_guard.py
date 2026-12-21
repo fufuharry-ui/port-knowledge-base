@@ -235,3 +235,22 @@ def test_config_overlay_is_per_library(tmp_path, monkeypatch):
     assert (cfg.timeout_seconds, cfg.termination_grace_seconds) == (300, 3)
     assert cfg.transaction_dir == tmp_path / "tx"
     assert load_compile_runtime_config(tmp_path / "other").termination_grace_seconds == 5
+
+
+def test_explicit_env_isolates_host_and_overlays_only_library_config(tmp_path, monkeypatch):
+    host_dir = tmp_path.parent / "host-transactions"
+    monkeypatch.setenv("COMPILE_TIMEOUT_SECONDS", "999")
+    monkeypatch.setenv("COMPILE_TRANSACTION_DIR", str(host_dir))
+
+    defaults = load_compile_runtime_config(tmp_path, env={})
+    assert defaults.timeout_seconds == 1800
+    assert defaults.transaction_dir == tmp_path / ".runtime" / "compile-transactions"
+
+    (tmp_path / ".env").write_text(
+        "COMPILE_TRANSACTION_DIR=local-tx\nCOMPILE_TIMEOUT_SECONDS=123\n", encoding="utf-8")
+    local = load_compile_runtime_config(tmp_path, env={})
+    assert (local.timeout_seconds, local.transaction_dir) == (123, tmp_path / "local-tx")
+    override = load_compile_runtime_config(tmp_path, env={"COMPILE_TIMEOUT_SECONDS": "321"})
+    assert (override.timeout_seconds, override.transaction_dir) == (321, tmp_path / "local-tx")
+    inherited = load_compile_runtime_config(tmp_path)
+    assert (inherited.timeout_seconds, inherited.transaction_dir) == (999, host_dir)

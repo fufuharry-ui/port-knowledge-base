@@ -2,6 +2,8 @@ import asyncio
 import json
 import logging
 import os
+import re
+from collections import ChainMap
 import threading
 from contextlib import asynccontextmanager, contextmanager, redirect_stdout
 import io
@@ -33,10 +35,22 @@ from api.compile_transactions import (
 from api.durable_fs import probe_durable_directory
 from api.runtime_guard import (
     ApiInstanceLock,
+    COMPILE_KEYS,
+    TxnDirLock,
+    library_locks,
+    realpath_norm,
     CompileRuntimeConfig,
     ServiceReadiness,
     load_compile_runtime_config,
 )
+from api.publish_binding import (
+    EXTERNAL, evaluate_library_mode, has_blocking_transactions, local_binding,
+    require,
+)
+from api.publish_store import project_conflicts, verify_legacy_view_matches_published
+from api.publish_transactions import recover_library
+import scripts.search as _search_module
+from scripts.logger import bind_log_directory
 from api.upload_intake import (
     discard_staged_upload,
     prepare_upload_transaction,
@@ -75,6 +89,7 @@ class AppRuntime:
     readiness: ServiceReadiness
     instance_lock: ApiInstanceLock
     resolved_base: Path | None = None
+    txn_dir_lock: TxnDirLock | None = None
 
 
 def _runtime_base_dir(runtime: AppRuntime) -> Path:
@@ -115,9 +130,31 @@ try:
         for _line in _env_file.read_text(encoding="utf-8").splitlines():
             if "=" in _line and not _line.startswith("#"):
                 _k, _v = _line.split("=", 1)
-                os.environ.setdefault(_k.strip(), _v.strip())
+                if _k.strip().upper() not in COMPILE_KEYS:
+                    os.environ.setdefault(_k.strip(), _v.strip())
 except Exception:
     pass
+
+
+class _SearchEnvironment(ChainMap):
+    """Scope the frozen search loader's setdefault calls to non-transaction settings."""
+
+    def setdefault(self, key, default=None):
+        if key.upper() in COMPILE_KEYS:
+            return os.environ.get(key)
+        return os.environ.setdefault(key, default)
+
+
+class _SearchOS:
+    environ = _SearchEnvironment(os.environ)
+
+    def __getattr__(self, key):
+        return getattr(os, key)
+
+
+# Keep the original callable (including direct imports and the API mock seam).
+# Only this module's os reference is scoped. Never swap or restore process-wide os.environ.
+_search_module.os = _SearchOS()
 
 
 # ─── jieba 预热 (Big-Loop #5, P-4) ───────────────────────────────────────────
@@ -136,7 +173,6 @@ RAW_DIR = BASE_DIR / "raw"
 INDEX_FILE = WIKI_DIR / "index.yaml"
 META_DIR = BASE_DIR / "meta"
 ORIGINALS_DIR = BASE_DIR / "originals"
-ORIGINALS_DIR.mkdir(exist_ok=True)
 
 # 编译调度串行点:_schedule_compile 的 读/判 → 置 compiling → add_task 临界区。
 COMPILE_SCHEDULE_LOCK = threading.Lock()
@@ -1027,15 +1063,62 @@ def _audit_base(request: Request) -> Path:
     return _runtime_base_dir(runtime) if runtime else BASE_DIR
 
 
-def _live_conflicts(request: Request):
+def _recovery_error(runtime):
+    runtime.readiness.mark_recovery_required("publish_corrupt")
+    raise HTTPException(503, detail={"code": "recovery_required"})
+
+
+def _publish_guard(runtime, *, view=False, consistency=False):
+    if runtime is None:
+        return "v1"
+    base = _runtime_base_dir(runtime)
+    try:
+        lock = runtime.txn_dir_lock
+        if lock:
+            require(lock.transaction_dir == realpath_norm(runtime.config.transaction_dir))
+        mode = evaluate_library_mode(base, runtime.config)
+        if lock:
+            require(mode == lock.library_mode, "library_mode_changed")
+        if mode == "v1":
+            return mode
+        require(mode == "v2_active", "bootstrap_pending")
+        if lock:
+            require(local_binding(base)["library_id"] == lock.library_id, "library_changed")
+        check = has_blocking_transactions(base, runtime.config)
+        require(check.status != "recovery_required")
+        result = verify_legacy_view_matches_published(base) if view else mode
+        require(result != "publish_corrupt")
+    except Exception:
+        _recovery_error(runtime)
+    if consistency and check.status == "active_transaction":
+        raise HTTPException(409, detail={"code": "compile_in_progress"})
+    if consistency and result == "diverged":
+        raise HTTPException(409, detail={"code": "legacy_view_diverged_from_published"})
+    return result
+
+
+def _project_effective(request, effective, view):
+    if view == "v1":
+        return effective
+    try:
+        return project_conflicts(_audit_base(request), effective)
+    except Exception:
+        _recovery_error(_endpoint_runtime(request))
+
+
+def _live_conflicts(request: Request, view="v1"):
     with audit_context(base=_audit_base(request)):
-        return extract_effective_contradictions(load_contradictions())
+        effective = extract_effective_contradictions(load_contradictions())
+    return _project_effective(request, effective, view)
 
 
 async def search_endpoint(request: SearchQuery, http_request: Request):
+    if _publish_guard(_endpoint_runtime(http_request), view=True) == "diverged":
+        raise HTTPException(409, detail={"code": "legacy_view_diverged_from_published"})
     try:
         client = get_llm_client()
-        with audit_context(base=_audit_base(http_request)):
+        base = _audit_base(http_request)
+        with audit_context(base=base), bind_log_directory(base / "wiki"):
             answer = search(request.query, client, verbose=False)
         # Extract source doc_ids from answer text
         import re
@@ -1051,6 +1134,9 @@ async def search_endpoint(request: SearchQuery, http_request: Request):
 
 async def search_stream(q: str, http_request: Request):
     """SSE streaming search endpoint used by the Search page."""
+    view = _publish_guard(_endpoint_runtime(http_request), view=True)
+    projected = _live_conflicts(http_request, view) if view != "v1" else None
+
     async def generate():
         try:
             client = get_llm_client()
@@ -1088,7 +1174,7 @@ async def search_stream(q: str, http_request: Request):
             yield {"data": json.dumps({"type": "thought", "step": 3, "message": "✍️ 生成精确回答并注入原文引用..."})}
             try:
                 # Big-Loop #3: 加载已知矛盾,Top 文档间有矛盾 → 回答附 ⚠️ 提示
-                contradictions = _live_conflicts(http_request)
+                contradictions = projected if projected is not None else _live_conflicts(http_request)
                 model = os.environ.get("SEARCH_MODEL", "gpt-4o")
                 for token in layer3_answer_stream(
                     q, top_docs, client, model, index, contradictions=contradictions,
@@ -1110,6 +1196,9 @@ async def qa_stream(request: QAQuery, http_request: Request):
     """SSE streaming Q&A used by the ChatPanel on /qa page.
     Emits: thought, source, entity, delta, done events.
     """
+    view = _publish_guard(_endpoint_runtime(http_request), view=True)
+    projected = _live_conflicts(http_request, view) if view != "v1" else None
+
     async def generate():
         try:
             client = get_llm_client()
@@ -1168,7 +1257,7 @@ async def qa_stream(request: QAQuery, http_request: Request):
             # Step 6: Stream answer (Big-Loop #5: 真流式透传 token,首 token 立即可见)
             try:
                 # Big-Loop #3: 加载已知矛盾,Top 文档间有矛盾 → 回答附 ⚠️ 提示
-                contradictions = _live_conflicts(http_request)
+                contradictions = projected if projected is not None else _live_conflicts(http_request)
                 for token in layer3_answer_stream(
                     request.query, top_docs, client, model, index,
                     contradictions=contradictions, history=request.history,
@@ -1201,9 +1290,13 @@ async def lint_endpoint():
 # ─── GET/POST /api/v1/consistency (Big-Loop #3: 跨文档一致性稽核) ─────────────
 
 async def consistency_get(request: Request):
+    view = _publish_guard(_endpoint_runtime(request), view=True)
     with audit_context(base=_audit_base(request)):
         report = await asyncio.to_thread(load_contradictions)
         effective = await asyncio.to_thread(extract_effective_contradictions, report)
+    effective = _project_effective(request, effective, view)
+    if view == "diverged":
+        report = dict(report, input_current=False)
     checked = report.get("candidates_checked")
     return {**report, "status": "success", "effective_contradictions": effective,
             "candidates_checked": checked if type(checked) is int and checked >= 0 else 0}
@@ -1245,7 +1338,8 @@ def _consistency_guard(runtime):
                 runtime.readiness.require_ready()
             except RuntimeError:
                 raise HTTPException(503, detail={"code": "recovery_required"}) from None
-            if _list_active_manifests_guarded(runtime):
+            mode = _publish_guard(runtime, view=True, consistency=True)
+            if mode == "v1" and _list_active_manifests_guarded(runtime):
                 raise HTTPException(409, detail={"code": "compile_in_progress"})
             yield
         finally:
@@ -1291,47 +1385,36 @@ async def consistency_run(request: Request, body: ConsistencyRequest | None = Bo
 # ─── E005 Task 8:lifespan、单实例锁与启动恢复门禁 ────────────────────────────
 
 def _build_lifespan(base_dir: Path):
-    """构造绑定 base_dir 的 lifespan(设计 §6.1、§17)。
-
-    启动顺序(任何一步失败即拒绝启动,进程不得开始服务):
-
-        加载并校验 CompileRuntimeConfig(纯解析,无 I/O)
-        → 获取 ApiInstanceLock(第二实例立即失败)
-        → probe_durable_directory(transaction_dir)
-        → recover_startup(任何 blocker → 拒绝启动)
-        → 挂接 AppRuntime,service_mode=ready,开始服务
-
-    实例锁覆盖 配置/探针/恢复/服务 全周期,仅在 lifespan shutdown 释放。
-    recover_startup 自身不获取实例锁(Phase 1 评审结论),锁由本 lifespan 持有。
-    """
-
+    """Hold both locks across read-only admission, recovery, serving and shutdown."""
     @asynccontextmanager
     async def _lifespan(app: FastAPI):
-        config = load_compile_runtime_config(base_dir)  # ValueError → 启动失败
-        lock = ApiInstanceLock(config.instance_lock_path)
-        lock.acquire()  # portalocker.AlreadyLocked → 第二实例启动失败
-        try:
-            probe_durable_directory(config.transaction_dir)
-            report = recover_startup(base_dir, config)
-            for warning in report.warnings:
-                logger.warning("startup recovery warning: %s", warning)
-            if not report.ready:
-                for blocker in report.blockers:
-                    logger.error("startup recovery blocker: %s", blocker)
-                raise RuntimeError(
-                    "startup recovery blocked; refusing to serve "
-                    f"({len(report.blockers)} blockers)"
-                )
-            app.state.runtime = AppRuntime(
-                config=config,
-                readiness=ServiceReadiness(),
-                instance_lock=lock,
-                resolved_base=base_dir,
-            )
-            yield
-        finally:
-            app.state.runtime = None
-            lock.release()
+        config = load_compile_runtime_config(base_dir)
+        t = config.transaction_dir
+        with library_locks(base_dir, t) as (instance, locks):
+            txn, = locks
+            try:
+                mode = evaluate_library_mode(base_dir, config)
+                if mode == "v2_active":
+                    require(t.is_dir() and (t / EXTERNAL).is_file(), "missing_transaction_root")
+                    probe_durable_directory(t)
+                if mode != "v1":
+                    mode = recover_library(base_dir, config)
+                if mode == "v1":
+                    require(evaluate_library_mode(base_dir, config) == "v1")
+                    probe_durable_directory(t)
+                    report = recover_startup(base_dir, config)
+                    for warning in report.warnings:
+                        logger.warning("startup recovery warning: %s", warning)
+                    if not report.ready:
+                        for blocker in report.blockers:
+                            logger.error("startup recovery blocker: %s", blocker)
+                        raise RuntimeError(f"startup recovery blocked ({len(report.blockers)} blockers)")
+                txn.library_mode = mode
+                txn.library_id = local_binding(base_dir)["library_id"] if mode == "v2_active" else None
+                app.state.runtime = AppRuntime(config, ServiceReadiness(), instance, base_dir, txn)
+                yield
+            finally:
+                app.state.runtime = None
 
     return _lifespan
 
@@ -1399,6 +1482,20 @@ def create_app(
                 request.method, request.url.path, mode, reason,
             )
             return JSONResponse(status_code=503, content=RECOVERY_REQUIRED_BODY)
+        path = request.url.path.rstrip("/")
+        legacy_write = (
+            request.method == "POST" and (path in ("/api/v1/upload", "/api/v1/ingest")
+                                           or re.fullmatch(r"/api/v1/docs/[^/]+/recompile", path))
+            or request.method == "DELETE" and re.fullmatch(r"/api/v1/docs/[^/]+", path)
+        )
+        if legacy_write:
+            try:
+                library_mode = _publish_guard(runtime)
+            except HTTPException:
+                return JSONResponse(status_code=503, content=RECOVERY_REQUIRED_BODY)
+            if library_mode == "v2_active":
+                return JSONResponse(status_code=409,
+                                    content={"detail": {"code": "v2_write_pipeline_pending"}})
         return await call_next(request)
 
     # CORS 在门禁之后注册,成为最外层中间件,门禁 503 响应同样携带 CORS 头。

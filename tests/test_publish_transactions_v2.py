@@ -91,3 +91,87 @@ def test_kind_specific_transitions(tmp_path):
     with pytest.raises(PublishError):
         tx.transition(folder, replace(m, kind="delete"), "SCHEDULED")
     assert tx.load_any_manifest(folder) == m
+
+
+@pytest.mark.parametrize("case", ["mismatch", "survivor", "gone"])
+def test_v2_recorded_tree_must_be_confirmed(tmp_path, monkeypatch, case):
+    tx = engine()
+    folder, m, payload = regular(tmp_path, "RUNNING", True)
+    (tmp_path / PUB / "id_allocations.jsonl").write_bytes(payload)
+    m = replace(m, process=dict(pid=42, create_time=1, platform="win32", process_group_id=42,
+                                executable="python", command_fingerprint="scripts.compile|d",
+                                cwd=str(tmp_path)))
+    fs.durable_write_yaml(folder / "manifest.yaml", tx.asdict(m))
+    status = "identity_mismatch" if case == "mismatch" else "process_gone"
+    monkeypatch.setattr(tx.processes, "verify_process_identity",
+                        lambda _: tx.processes.IdentityStatus(status))
+    calls = []
+
+    def sweep(identity, grace):
+        calls.append(identity.pid)
+        return (tx.processes.TerminationResult("survivors_remaining", (43,)) if case == "survivor"
+                else tx.processes.TerminationResult("already_gone"))
+    monkeypatch.setattr(tx.processes, "terminate_process_tree", sweep)
+    before = snapshot(tmp_path)
+    if case == "gone":
+        assert resume(tmp_path) == "v2_active"
+        assert not folder.exists()
+    else:
+        with pytest.raises(PublishError):
+            resume(tmp_path)
+        assert snapshot(tmp_path) == before
+    assert calls == ([] if case == "mismatch" else [42])
+
+
+def test_unallocated_rollback_mode_and_state_are_one_write(tmp_path, monkeypatch):
+    from test_publish_bootstrap_and_recovery import Crash, crash_after
+    folder, m, payload = regular(tmp_path)
+    with monkeypatch.context() as mp:
+        crash_after(mp, "ROLLBACKING")
+        with pytest.raises(Crash):
+            resume(tmp_path)
+    assert read(folder / "manifest.yaml")["rollback_mode"] == "unallocated_prepared"
+    assert resume(tmp_path) == "v2_active"
+    assert not folder.exists()
+
+
+def test_permanent_receipt_required_even_when_manifest_says_cleanup_verified(tmp_path, monkeypatch):
+    from test_publish_bootstrap_and_recovery import Crash, crash_after
+    folder, _, _ = regular(tmp_path)
+    with monkeypatch.context() as mp:
+        crash_after(mp, "flags")
+        with pytest.raises(Crash):
+            resume(tmp_path)
+    (tmp_path / RECEIPTS / "terminal/job.yaml").unlink()
+    before = snapshot(tmp_path)
+    with pytest.raises(PublishError):
+        resume(tmp_path)
+    assert folder.exists() and snapshot(tmp_path) == before
+
+
+def test_acceptance_is_separate_and_not_high_water_evidence(tmp_path):
+    tx = engine()
+    _, m, _ = regular(tmp_path)
+    tx.persist_acceptance(tmp_path, m)
+    path = tmp_path / RECEIPTS / "accepted/job.yaml"
+    assert read(path)["state"] == "ACCEPTED"
+    before = path.read_bytes()
+    verify_static(tmp_path)
+    assert resume(tmp_path) == "v2_active"
+    assert path.read_bytes() == before
+    assert read(tmp_path / RECEIPTS / "terminal/job.yaml")["state"] == "ROLLED_BACK"
+
+
+def test_existing_seed_never_replaced(tmp_path):
+    tx = engine()
+    seed = b"ontology_tree: []\n"
+    root = tmp_path / PUB
+    assert tx.publish_seed(root, seed) is False
+    path = root / f"seeds/{sha(seed)}.yaml"
+    inode = path.stat().st_ino
+    assert tx.publish_seed(root, seed) is True
+    assert path.stat().st_ino == inode
+    path.write_bytes(b"damage")
+    with pytest.raises(PublishError):
+        tx.publish_seed(root, seed)
+    assert path.read_bytes() == b"damage"

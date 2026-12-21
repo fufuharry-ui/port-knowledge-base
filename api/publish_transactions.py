@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
+import json
 import re
 import secrets
 import shutil
@@ -211,7 +212,7 @@ def bootstrap(base, *, seed_ontology=None, seed_mode=None):
     t, root = cfg.transaction_dir, base / store.PUB
     with library_locks(base, t):
         require(evaluate_library_mode(base, cfg) == "v1" and not entries(t)
-                and not any(v1.find_orphan_compiling_docs(base)), "bootstrap_blocked")
+                and not entries(cfg.upload_intake_dir) and not any(v1.find_orphan_compiling_docs(base)), "bootstrap_blocked")
         seed = Path(seed_ontology).read_bytes() if seed_ontology is not None else store.EMPTY_SEED
         inv = store.inventory(base, seed)
         scan_orphans(base)
@@ -282,6 +283,18 @@ def _check_active(base, t, library):
             and local["bound_transaction_dir"] == canonical(t)
             and local["state"] == external["state"] == "active"
             and "rebind_intent" not in local, "binding_mismatch")
+
+
+def persist_acceptance(base, m):
+    """Non-terminal audit only. Never use acceptance to prove a ledger prefix."""
+    _validate(m)
+    require(m.kind != "bootstrap" and m.state not in TERMINAL
+            and m.library_id == local_binding(base)["library_id"], "invalid_acceptance")
+    directory = base / store.RECEIPTS / "accepted"
+    require(not redirected(directory.parent) and not redirected(directory), "redirected_receipts")
+    fs.durable_write_yaml(directory / (m.job_id + ".yaml"), dict(
+        schema_version=2, library_id=m.library_id, job_id=m.job_id, kind=m.kind, state="ACCEPTED"
+    ), no_overwrite=True)
 
 
 def _receipt(base, m):
@@ -407,16 +420,27 @@ def _abort_bootstrap(base, t, intent, folder, m):
         if present(seed) and not m.reused_existing_seed:
             require(fs.sha256_file(seed) == m.seed_sha256, "seed_digest")
             fs.durable_unlink(seed)
+    # Keep the manifest until all claimed parent directories have been removed.
+    # An empty unrelated directory is not evidence that we own it.
+    if m:
+        parents = {root / "seeds"}
+        for c in m.owned_claims:
+            parent = (root / c["target"]).parent
+            while parent != root:
+                parents.add(parent)
+                parent = parent.parent
+        for path in sorted(parents, key=lambda p: -len(p.parts)):
+            if present(path):
+                require(path.is_dir() and not entries(path), "unowned_bootstrap_residue")
+                path.rmdir()
+                fs.fsync_parent_directory(path)
+    require(all(p == base / LOCAL for p in entries(root)), "unowned_bootstrap_residue")
     if folder:
         shutil.rmtree(folder)
         fs.fsync_parent_directory(folder)
     if present(base / LOCAL):
         fs.durable_unlink(base / LOCAL)
     if present(root):
-        for path in sorted(root.rglob("*"), key=lambda p: -len(p.parts)):
-            require(not redirected(path) and path.is_dir(), "unowned_bootstrap_residue")
-            path.rmdir()
-            fs.fsync_parent_directory(path)
         root.rmdir()
         fs.fsync_parent_directory(root)
     if present(t / EXTERNAL):
@@ -482,7 +506,6 @@ def _allocation(root, m):
 
 
 def _apply_registry(root, ledger, allocated_ids):
-    import json
     ids = [json.loads(line)["doc_id"] for line in ledger.splitlines()]
     registry = read(root / "id_registry.yaml")
     if registry != {"ids": ids}:

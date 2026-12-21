@@ -2162,3 +2162,182 @@ def test_p6_same_runtime_audit_for_search_and_streams(audit_case, monkeypatch, t
                client.get("/api/v1/search/stream?q=q").text,
                client.post("/api/v1/qa", json={"query": "q"}).text]
     assert ["latency" in s for s in answers] == [True, True, True]
+
+
+def test_rf03a_import_and_dynamic_env_are_isolated(tmp_path):
+    import os
+    import shutil
+    import subprocess
+    import sys
+
+    source = tmp_path / "source"
+    cwd = tmp_path / "unrelated"
+    cwd.mkdir()
+    for name in ("api", "scripts"):
+        shutil.copytree(_DATA_DIR / name, source / name, ignore=shutil.ignore_patterns("__pycache__"))
+    (source / ".env").write_text(
+        "COMPILE_TRANSACTION_DIR=module-tx\nCOMPILE_TIMEOUT_SECONDS=90\n"
+        "COMPILE_TERMINATION_GRACE_SECONDS=4\nSEARCH_MODEL=offline")
+    code = """
+from pathlib import Path
+import os
+import api.main as api
+import scripts.search as search
+from api.runtime_guard import load_compile_runtime_config
+assert not list(Path.cwd().iterdir())
+assert not (api.BASE_DIR / 'originals').exists()
+assert os.environ['SEARCH_MODEL'] == 'offline'
+assert 'COMPILE_TRANSACTION_DIR' not in os.environ
+for get in (api.get_llm_client, search.get_llm_client):
+    try:
+        get()
+    except RuntimeError:
+        pass
+    other = load_compile_runtime_config(Path.cwd())
+    assert other.transaction_dir == Path.cwd() / '.runtime/compile-transactions'
+    assert (other.timeout_seconds, other.termination_grace_seconds)==(1800,5)
+    assert load_compile_runtime_config(api.BASE_DIR).transaction_dir == api.BASE_DIR / 'module-tx'
+os.environ['COMPILE_TIMEOUT_SECONDS']='333'
+assert load_compile_runtime_config(Path.cwd()).timeout_seconds==333
+"""
+    env = dict(os.environ, PYTHONPATH=str(source))
+    for key in ("OPENAI_API_KEY", "SEARCH_MODEL", "COMPILE_TIMEOUT_SECONDS",
+                "COMPILE_TRANSACTION_DIR", "COMPILE_TERMINATION_GRACE_SECONDS"):
+        env.pop(key, None)
+    subprocess.run([sys.executable, "-B", "-c", code], cwd=cwd, env=env,
+                   check=True, timeout=30)
+
+
+def test_rf03a_search_log_follows_runtime(tmp_path, monkeypatch):
+    import scripts.logger as log
+    sandbox = tmp_path / "cwd"
+    sandbox.mkdir()
+    monkeypatch.chdir(sandbox)
+    monkeypatch.setattr(log, "global_logger", log._DEFAULT_GLOBAL_LOGGER)
+
+    def search(query, client, verbose):
+        log.global_logger.log("search", query)
+        return "ok"
+    with patch("api.main.get_llm_client", return_value=object()), patch("api.main.search", search):
+        assert client.post("/api/v1/search", json={"query": "local"}).json()["answer"] == "ok"
+    assert "local" in (tmp_path / "wiki/log.md").read_text()
+    assert not (sandbox / "wiki").exists()
+
+
+@pytest.fixture
+def published_case(tmp_path, audit_case):
+    from hashlib import sha256
+    from api.publish_transactions import bootstrap
+    from test_publish_store_and_allocations import put
+    for doc in ("doc_A", "doc_B", "doc_C"):
+        raw = (tmp_path / f"raw/{doc}.txt").read_bytes()
+        (tmp_path / "originals" / doc).write_bytes(raw)
+        put(tmp_path / f"raw/{doc}.meta.yaml", dict(
+            id=doc, status="compiled", file_hash="sha256:" + sha256(raw).hexdigest(),
+            source_original="originals/" + doc))
+        put(tmp_path / f"wiki/{doc}.summary.yaml", dict(doc_id=doc, abstract="test"))
+        put(tmp_path / f"meta/ontology/{doc}.ontology.yaml", dict(doc_id=doc, ontology_nodes=[]))
+    bootstrap(tmp_path, seed_mode="empty")
+    application = create_app(base_dir=tmp_path, allow_path_override=True)
+    with TestClient(application) as tc:
+        assert tc.get("/api/v1/ready").status_code == 200
+        yield tc, application.state.runtime, audit_case
+
+
+def test_rf03a_all_v1_writes_block_before_parse(published_case, tmp_path):
+    from test_publish_locks_and_binding import snapshot
+    tc, rt, _ = published_case
+    before = snapshot(tmp_path)
+    for method, route in (("POST", "upload"), ("POST", "ingest"), ("POST", "docs/doc_A/recompile"),
+                          ("DELETE", "docs/doc_A")):
+        refused(tc.request(method, "/api/v1/" + route, content=b"bad",
+                           headers={"Content-Type": "multipart/form-data"}), "v2_write_pipeline_pending")
+    rt.readiness.mark_recovery_required("test")
+    refused(tc.post("/api/v1/upload"), "recovery_required", 503)
+    assert snapshot(tmp_path) == before
+
+
+@pytest.mark.parametrize("method,route", [("GET", "consistency"), ("POST", "search"),
+                                         ("GET", "search/stream?q=query"), ("POST", "qa"),
+                                         ("POST", "upload"), ("POST", "consistency")])
+def test_rf03a_corruption_beats_write_and_sse_handlers(published_case, tmp_path, method, route):
+    tc, rt, _ = published_case
+    (tmp_path / "meta/published/id_allocations.jsonl").write_bytes(b"")
+    with patch("api.main.get_llm_client", return_value=MagicMock()):
+        refused(tc.request(method, "/api/v1/" + route, json={"query": "test"}),
+                "recovery_required", 503)
+    assert tc.get("/api/v1/ready").status_code == 503
+
+
+def test_rf03a_mixed_staging_blocks_without_cleanup(published_case):
+    tc, rt, _ = published_case
+    p = rt.config.transaction_dir / ".staging-v1"
+    p.mkdir()
+    refused(tc.post("/api/v1/ingest"), "recovery_required", 503)
+    assert p.exists()
+
+
+@pytest.mark.parametrize("changed", ["raw", "title", "summary"])
+def test_rf03a_projection_and_sync_search(published_case, tmp_path, changed):
+    import api.main as api
+    tc, rt, a = published_case
+    provider = a.provider(a.response(a.row(), a.row("C")))
+    with patch("api.main.get_llm_client", return_value=provider), patch("api.main.search", return_value="ok"):
+        assert tc.post(AUDIT).json()["publish_confirmed"]
+        assert tc.post("/api/v1/search", json={"query": "test"}).status_code == 200
+        assert len(tc.get(AUDIT).json()["effective_contradictions"]) == 2
+        if changed == "raw":
+            (a.raw / "doc_C.txt").write_text("changed")
+        else:
+            data = yaml.safe_load(a.index.read_bytes())
+            data["documents"][2]["title" if changed == "title" else "abstract_short"] = "new"
+            a.index.write_bytes(yaml.safe_dump(data).encode())
+        refused(tc.post("/api/v1/search", json={"query": "test"}),
+                "legacy_view_diverged_from_published")
+        refused(tc.post(AUDIT), "legacy_view_diverged_from_published")
+        assert provider.chat.completions.create.call_count == 1
+        data = tc.get(AUDIT).json()
+        assert data["input_current"] is False
+        assert [r["doc_b"] for r in data["effective_contradictions"]] == ["doc_B"]
+        docs = [{"id": "doc_A"}, {"id": "doc_B"}]
+
+        def stream(*args, contradictions, **kw):
+            yield ",".join(r["doc_b"] for r in contradictions)
+        with patch.object(api, "layer1_filter", return_value=docs), \
+                patch.object(api, "layer2_score", return_value=docs), \
+                patch.object(api, "layer3_answer_stream", stream):
+            for result in (tc.get("/api/v1/search/stream?q=test"),
+                           tc.post("/api/v1/qa", json={"query": "test"})):
+                assert result.status_code == 200
+                assert "doc_B" in result.text and "doc_C" not in result.text
+                assert '"doc_B"' in result.text
+
+
+def test_rf03a_drift_during_inference_preserves_report(published_case):
+    tc, _, a = published_case
+    a.run(a.row(), a.row("C"))
+    before = a.main.read_bytes()
+
+    def change(**kwargs):
+        (a.raw / "doc_B.txt").write_text("drift")
+        return a.response(a.row(), a.row("C"))
+    provider = MagicMock()
+    provider.chat.completions.create.side_effect = change
+    with patch("api.main.get_llm_client", return_value=provider):
+        refused(tc.post(AUDIT), "legacy_view_diverged_from_published")
+    assert a.main.read_bytes() == before
+
+
+def test_rf03a_startup_mixed_residue_preserves_staging_and_releases_locks(tmp_path):
+    from api.runtime_guard import library_locks, load_compile_runtime_config
+    from test_publish_locks_and_binding import snapshot
+    cfg = load_compile_runtime_config(tmp_path)
+    p = cfg.transaction_dir / ".staging-first"
+    p.mkdir(parents=True)
+    (tmp_path / "meta/published").mkdir(parents=True)
+    with library_locks(tmp_path, cfg.transaction_dir):
+        before = snapshot(tmp_path)
+    with pytest.raises(RuntimeError):
+        _run_lifespan(create_app(base_dir=tmp_path, allow_path_override=True))
+    with library_locks(tmp_path, cfg.transaction_dir):
+        assert snapshot(tmp_path) == before

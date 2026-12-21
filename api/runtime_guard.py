@@ -219,6 +219,8 @@ class TxnDirLock(ApiInstanceLock):
     """Never unlink a lock file. Other waiters must see the same inode."""
 
     def __init__(self, txn_dir: Path):
+        self.library_mode: str | None = None
+        self.library_id: str | None = None
         self.transaction_dir = realpath_norm(txn_dir)
         super().__init__(txn_lock_path(self.transaction_dir))
 

@@ -13,7 +13,7 @@ import yaml
 from api import compile_transactions as v1
 from api import durable_fs as fs
 from api.runtime_guard import (
-    CompileRuntimeConfig, library_locks, load_compile_runtime_config, overlaps, realpath_norm,
+    library_locks, load_compile_runtime_config, overlaps, realpath_norm,
     redirected, validate_transaction_dir,
 )
 

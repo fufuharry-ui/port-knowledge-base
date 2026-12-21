@@ -234,3 +234,47 @@ except Crash:
     result = subprocess.run([sys.executable, "-c", code, str(tmp_path), stage], timeout=40)
     assert result.returncode == 73
     assert resume(tmp_path) == ("v1" if stage == "object" else "v2_active")
+
+
+@pytest.mark.parametrize("stage", ["intent-external_bound", "id_registry.yaml", "quarantine"])
+def test_api_lifespan_replays_the_same_intent(tmp_path, stage, monkeypatch):
+    from api.main import create_app
+    from fastapi.testclient import TestClient
+    from api.runtime_guard import TxnDirLock
+    import portalocker
+    cfg = setup_library(tmp_path)
+    with monkeypatch.context() as mp:
+        crash_after(mp, stage)
+        with pytest.raises(Crash):
+            start(tmp_path)
+    with TestClient(create_app(base_dir=tmp_path, allow_path_override=True)) as tc:
+        assert tc.get("/api/v1/ready").status_code == 200
+        with pytest.raises(portalocker.exceptions.LockException):
+            TxnDirLock(cfg.transaction_dir).acquire()
+        if stage in AFTER:
+            verify_static(tmp_path)
+        else:
+            assert not (tmp_path / PUB).exists()
+    with TxnDirLock(cfg.transaction_dir):
+        assert not (tmp_path / INTENT).exists()
+
+
+def test_bootstrap_refuses_unidentified_upload_intake(tmp_path):
+    cfg = setup_library(tmp_path)
+    (cfg.upload_intake_dir / ".staging-unknown").mkdir(parents=True)
+    with pytest.raises(PublishError):
+        start(tmp_path)
+    assert not (tmp_path / INTENT).exists() and not (tmp_path / PUB).exists()
+
+
+def test_abort_does_not_remove_unowned_empty_directory(tmp_path, monkeypatch):
+    setup_library(tmp_path)
+    with monkeypatch.context() as mp:
+        crash_after(mp, "intent-external_bound")
+        with pytest.raises(Crash):
+            start(tmp_path)
+    extra = tmp_path / PUB / "foreign"
+    extra.mkdir(parents=True)
+    with pytest.raises(PublishError):
+        resume(tmp_path)
+    assert extra.is_dir()

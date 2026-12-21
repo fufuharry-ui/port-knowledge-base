@@ -2182,3 +2182,23 @@ def test_cli_can_recover_intent_before_manifest(tmp_path, monkeypatch, capsys):
     assert job in capsys.readouterr().out
     assert cli_main(["recover", job, "--base-dir", str(tmp_path)]) == 0
     assert not (tmp_path / INTENT).exists()
+
+
+def test_pending_v2_commit_readonly_then_manual_replay(tmp_path, monkeypatch, capsys):
+    from test_publish_bootstrap_and_recovery import setup_library, crash_after, start, Crash
+    from api.publish_binding import INTENT, read
+    from api.publish_store import verify_static
+    from test_publish_locks_and_binding import snapshot
+    setup_library(tmp_path)
+    with monkeypatch.context() as mp:
+        crash_after(mp, "COMMITTED")
+        with pytest.raises(Crash):
+            start(tmp_path)
+    job = read(tmp_path / INTENT)["bootstrap_job_id"]
+    before = snapshot(tmp_path)
+    for args in (["inspect"], ["verify", job]):
+        assert cli_main([*args, "--base-dir", str(tmp_path)]) == 1
+        assert "pending COMMITTED" in capsys.readouterr().out
+        assert before == snapshot(tmp_path)
+    assert cli_main(["recover", job, "--base-dir", str(tmp_path)]) == 0
+    assert verify_static(tmp_path)["job_id"] == job

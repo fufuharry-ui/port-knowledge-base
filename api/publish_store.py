@@ -14,7 +14,9 @@ from api.publish_binding import (
     PublishError, digest_ok, entries, local_binding, parse_yaml, present, read, require, token,
 )
 from api.runtime_guard import redirected
-from scripts.consistency import _doc_evidence, _digest
+from scripts.consistency import (
+    _doc_evidence, _digest, _graph as validate_graph, _pair_key, find_contradiction_candidates,
+)
 
 EMPTY_SEED = b"ontology_tree: []\n"
 PUB = "meta/published"
@@ -96,17 +98,21 @@ def legacy_identity(index, raw_dir):
     return result
 
 
+def _view_identity(index, raw, kg, entity):
+    docs = legacy_identity(index, raw)
+    pairs = find_contradiction_candidates(kg["edges"], entity["edges"])
+    return {"documents": docs, "pairs": {
+        _pair_key(a, b): pair_hash(docs, a, b) for a, b in pairs if a in docs and b in docs
+    }}
+
+
 def pair_hash(identity, a, b):
     return _digest({key: identity[key]["full_text_sha256"] for key in (a, b)})
 
 
 def _graph(path):
     result = read(path) if present(path) else {"edges": []}
-    edges = result.get("edges")
-    require(isinstance(edges, list) and all(
-        isinstance(row, dict) and all(isinstance(row.get(k), str) and row[k].strip()
-                                     for k in ("source", "target", "type"))
-        for row in edges), "invalid_graph")
+    validate_graph(result, entity=path.name == "entity_relations.yaml")
     return result
 
 
@@ -215,7 +221,7 @@ def _inventory(base, seed):
                   "meta/ontology/*.ontology.yaml", "meta/relations/*.relations.yaml")
     extras = sorted(p.relative_to(base).as_posix() for pattern in candidates
                     for p in base.glob(pattern) if p.is_file() and p not in used)
-    generation = {"legacy_view_identity.yaml": encode(legacy_identity(index, raw)),
+    generation = {"legacy_view_identity.yaml": encode(_view_identity(index, raw, kg, entity)),
                   "index.yaml": encode(index), "global_ontology.yaml": encode(tree),
                   "knowledge_graph.yaml": encode(kg), "entity_relations.yaml": encode(entity)}
     return Inventory(docs, versions, derived, index, generation, extras)
@@ -502,3 +508,43 @@ def verify_static(base, *, pending=None, allowed_tmp=()):
         return _verify_static(base, pending, allowed_tmp)
     except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError):
         raise PublishError("publish_corrupt") from None
+
+
+def _legacy_views(base):
+    root = base / PUB
+    current = verify_static(base)
+    published = read(root / "generations" / current["generation_id"] / "legacy_view_identity.yaml")
+    require(set(published) == {"documents", "pairs"} and
+            all(isinstance(v, dict) for v in published.values()), "invalid_view")
+    try:
+        index = read(base / "wiki/index.yaml")
+        live = _view_identity(index, base / "raw",
+                              _graph(base / "meta/relations/knowledge_graph.yaml"),
+                              _graph(base / "meta/ontology/entity_relations.yaml"))
+    except (OSError, TypeError, ValueError, KeyError, AttributeError, PublishError):
+        live = None
+    return published, live
+
+
+def verify_legacy_view_matches_published(base_dir):
+    try:
+        published, live = _legacy_views(Path(base_dir))
+        return "matched" if published == live else "diverged"
+    except (PublishError, OSError):
+        return "publish_corrupt"
+
+
+def project_conflicts(base, effective):
+    """RF-05 already checked confirmation and live eligibility. Intersect with G1."""
+    published, live = _legacy_views(base)
+    if live is None:
+        return []
+    result = []
+    for row in effective:
+        a, b = row["doc_a"], row["doc_b"]
+        key = _pair_key(a, b)
+        if (key in published["pairs"] and key in live["pairs"]
+                and published["pairs"][key] == live["pairs"][key] == row["pair_evidence_hash"]
+                and all(published["documents"][d] == live["documents"][d] for d in (a, b))):
+            result.append(row)
+    return result

@@ -151,3 +151,40 @@ def test_default_logger_only_and_context_restored(tmp_path, monkeypatch):
     logger.global_logger.log("three", "cwd")
     for name, word in (("custom", "one"), ("bound", "two"), ("wiki", "three")):
         assert word in (tmp_path / name / "log.md").read_text()
+
+
+def test_external_v1_copied_library_does_not_inherit_ownership(tmp_path):
+    import shutil
+    b = binding_module()
+    base, copy = tmp_path / "source", tmp_path / "copy"
+    base.mkdir()
+    cfg = guard.load_compile_runtime_config(base, {"COMPILE_TRANSACTION_DIR": str(tmp_path / "tx")})
+    prepare(base, cfg)
+    shutil.copytree(base, copy)
+    before = snapshot(tmp_path)
+    for lib in (base, copy):
+        with pytest.raises(b.PublishError, match="foreign_or_unproven_v1_residue"):
+            b.evaluate_library_mode(lib, cfg)
+    assert snapshot(tmp_path) == before
+
+
+@pytest.mark.parametrize("name", [".staging-a", ".cleanup-a"])
+def test_external_quarantine_is_never_assumed_private(tmp_path, name):
+    b = binding_module()
+    cfg = guard.load_compile_runtime_config(tmp_path, {"COMPILE_TRANSACTION_DIR": "external"})
+    (cfg.transaction_dir / name).mkdir(parents=True)
+    with pytest.raises(b.PublishError, match="foreign_or_unproven_v1_residue"):
+        b.evaluate_library_mode(tmp_path, cfg)
+    assert (cfg.transaction_dir / name).is_dir()
+
+
+def test_redirected_transaction_or_lock_into_meta_rejected_before_mkdir(tmp_path):
+    protected = tmp_path / "meta"
+    protected.mkdir()
+    link_dir(tmp_path / "escape", protected)
+    with pytest.raises(ValueError):
+        guard.load_compile_runtime_config(tmp_path, {"COMPILE_TRANSACTION_DIR": "escape/tx"})
+    link_dir(tmp_path / ".port-kb-txn-locks", protected)
+    with pytest.raises(ValueError):
+        guard.load_compile_runtime_config(tmp_path, {"COMPILE_TRANSACTION_DIR": "tx"})
+    assert not list(protected.iterdir())

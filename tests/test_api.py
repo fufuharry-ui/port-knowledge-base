@@ -1878,6 +1878,61 @@ def refused(response, code, status=409):
     assert response.json() == {"detail": {"code": code}}
 
 
+@pytest.mark.parametrize("code,message", [
+    ("llm_configuration", "模型服务不可用，请检查配置后重试"),
+    ("model_quota", "模型服务额度不足，请恢复额度后重试"),
+])
+def test_no_client_full_post_preserves_partial_retry_base(audit_case, code, message):
+    a = audit_case
+    provider = a.provider(a.response(a.row(), a.row("C")), a.response(a.row()))
+    with patch("api.main.get_llm_client", return_value=provider):
+        complete = client.post(AUDIT).json()
+        partial = client.post(AUDIT).json()
+    assert complete["run_status"] == "completed"
+    assert partial["run_status"] == "partial" and partial["judged_count"] == 1
+    assert partial["publish_confirmed"] and partial["last_complete_report"]["run_id"] == complete["run_id"]
+
+    def disk_bytes():
+        files = [a.main, *a.snapshots.rglob("*")]
+        return {p: p.read_bytes() for p in files if p.is_file()}
+
+    before = disk_bytes()
+    exc = RuntimeError("OPENAI_API_KEY https://SECRET C:/private")
+    if code == "model_quota":
+        exc.status_code = 402
+    with patch("api.main.get_llm_client", side_effect=exc):
+        response = client.post(AUDIT)
+    assert response.status_code == 200
+    failed = response.json()
+    assert failed["status"] == "error" and failed["run_status"] == "failed"
+    assert failed["error_code"] == code and failed["message"] == message
+    assert not any(v in response.text for v in ("SECRET", "OPENAI_API_KEY", "https://", "C:/private"))
+    assert failed["persisted"] is failed["publish_confirmed"] is False
+    assert failed["candidates_checked"] == failed["total"] == 0
+    assert failed["contradictions"] == failed["effective_contradictions"] == []
+    assert failed["last_complete_report"]["run_id"] == complete["run_id"]
+
+    current = client.get(AUDIT).json()
+    assert current["run_id"] == partial["run_id"]
+    assert current["judged_count"] == 1 and current["run_status"] == "partial"
+    assert current["persisted"] and current["publish_confirmed"]
+    assert current["last_complete_report"]["run_id"] == complete["run_id"]
+    assert not failed.get("run_id")
+    assert disk_bytes() == before
+
+    restored = a.provider(a.response(a.row("C", False)))
+    with patch("api.main.get_llm_client", return_value=restored):
+        response = retry(partial["run_id"])
+    assert response.status_code == 200
+    merged = response.json()
+    assert merged["run_status"] == "completed" and merged["judged_count"] == 2
+    assert merged["publish_confirmed"] and merged["total"] == 1
+    assert merged["pair_results"][0] == partial["pair_results"][0]
+    restored.chat.completions.create.assert_called_once()
+    prompt = restored.chat.completions.create.call_args.kwargs["messages"][1]["content"]
+    assert prompt.count("doc_a=") == 1 and "doc_b=doc_C" in prompt and "doc_b=doc_B" not in prompt
+
+
 def test_no_key_no_candidates_then_configuration_failure(audit_case):
     a = audit_case
     first = a.run(a.row(), a.row("C"))
@@ -1885,6 +1940,8 @@ def test_no_key_no_candidates_then_configuration_failure(audit_case):
         a.seed(0)
         r = client.post(AUDIT).json()
         assert r["run_status"] == "no_candidates" and r["candidates_total"] == 0
+        assert r["persisted"] and r["publish_confirmed"]
+        assert client.get(AUDIT).json()["run_id"] == r["run_id"]
         a.seed(1)
         r = client.post(AUDIT).json()
         assert r["status"] == "error" and r["total"] == 0

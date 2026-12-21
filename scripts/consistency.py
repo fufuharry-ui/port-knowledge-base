@@ -820,7 +820,7 @@ class Store:
                         durable_write_bytes(self.state, original)
                     raise
             try:
-                fsync_parent_directory(self.decision.parent)
+                fsync_parent_directory(self.decision)
             except OSError:
                 # The atomic switch has already committed. Report durability separately.
                 confirmed["durability_warning"] = "directory_sync_failed"
@@ -882,13 +882,13 @@ def run_consistency_check(client, model: str, *, kg_file=None, entity_file=None,
         if retry_failed_only:
             previous, state = store.load(frozen)
             pairs = _retry_pairs(previous, base_run_id, frozen)
-            if client is None:
-                # Preserve the retry base and its judged pairs when nothing can be sent.
-                return dict(_empty("failed"), status="error", error_code=ctx.client_error,
-                            last_complete_report=previous.get("last_complete_report"))
         else:
             previous, state = store.previous_for_merge()
             pairs = frozen.candidates
+        if pairs and client is None:
+            # Nothing can be submitted. Preserve the last confirmed run and its retry base.
+            return dict(_empty("failed"), status="error", error_code=ctx.client_error,
+                        candidates_checked=0, last_complete_report=store.history(state, frozen))
         metrics = {"batch_count": 0}
         rows = detect_contradictions_batch_detailed(
             pairs, client, model, evidence=frozen.evidence, batch_size=batch_size,
@@ -913,10 +913,7 @@ def run_consistency_check(client, model: str, *, kg_file=None, entity_file=None,
             if store.identity() != before:
                 raise ConsistencyConflict("stale_run")
             _check_cancel(event)
-            result = store.publish(report, state, before, live)
-        if pairs and client is None:
-            result.update(status="error", error_code=ctx.client_error)
-        return result
+            return store.publish(report, state, before, live)
     finally:
         lock.release()
 

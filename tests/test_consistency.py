@@ -696,16 +696,38 @@ def test_transient_evidence_suspends_only_until_reverified(audit_case, monkeypat
     assert [p["doc_b"] for p in a.run()["effective_contradictions"]] == expected
 
 
+@pytest.mark.parametrize("retry_only", [False, True])
+def test_no_client_skips_publication_even_with_retry_base(audit_case, monkeypatch, retry_only):
+    a = audit_case
+    complete = a.run(a.row(), a.row("C"))
+    partial = a.run(a.row())
+    store = a.mod._store()
+    before = store.identity()
+    publish = MagicMock(side_effect=AssertionError("no client must not publish"))
+    monkeypatch.setattr(a.mod.Store, "publish", publish)
+    failed = a.mod.run_consistency_check(None, "m", retry_failed_only=retry_only,
+                                         base_run_id=partial["run_id"] if retry_only else None)
+    publish.assert_not_called()
+    assert failed["status"] == "error" and failed["error_code"] == "llm_configuration"
+    assert failed["run_status"] == "failed" and not failed.get("run_id")
+    assert failed["persisted"] is failed["publish_confirmed"] is False
+    assert failed["candidates_checked"] == failed["total"] == 0
+    assert failed["contradictions"] == failed["effective_contradictions"] == []
+    assert failed["last_complete_report"]["run_id"] == complete["run_id"]
+    assert store.identity() == before
+
+
 def test_client_absent_manual_retry_and_evidence_policy(audit_case):
     a = audit_case
     a.seed(6)
     failed = a.mod.run_consistency_check(None, "m", batch_size=2)
-    assert_counts(failed, "failed", 0, 2, 4, 0)
-    assert all(p["retryable"] for p in failed["pair_results"])
-    model = a.provider(a.response(*(a.row(b, False) for b in "BCDEFG")))
-    retry = a.mod.run_consistency_check(model, "m", batch_size=6, retry_failed_only=True,
-                                        base_run_id=failed["run_id"])
-    assert_counts(retry, "completed", 6, 0, 0, 0)
+    assert not a.main.exists() and not a.snapshots.exists()
+    assert failed["run_status"] == "failed" and not failed.get("run_id")
+    assert failed["last_complete_report"] is None
+    pairs = [("doc_A", "doc_" + b) for b in "BCDEFG"]
+    rows = a.mod.detect_contradictions_batch_detailed(pairs, None, "m", batch_size=2)
+    assert [p["outcome"] for p in rows] == ["llm_error"] * 2 + ["pending"] * 4
+    assert all(p["retryable"] is True for p in rows)
     path = a.raw / "doc_B.txt"
     path.unlink()
     path.mkdir()
@@ -766,6 +788,42 @@ with c.audit_context(base=base):
         assert read["run_id"] == prior["run_id"]
         assert read["last_complete_report"]["run_id"] == complete["run_id"]
         assert [r["doc_b"] for r in a.run()["effective_contradictions"]] == ["doc_C"]
+
+
+@pytest.mark.parametrize("sync_error", [False, True])
+def test_publication_syncs_decision_parent(audit_case, monkeypatch, sync_error):
+    from api import durable_fs
+
+    a = audit_case
+    store = a.mod._store()
+    posix = MagicMock()
+    posix.name = "posix"
+    posix.O_RDONLY = 0
+    posix.open.return_value = 71
+    if sync_error:
+        posix.fsync.side_effect = OSError("directory fsync failed")
+    inner = MagicMock(wraps=durable_fs._fsync_parent_directory)
+
+    def sync_decision(path):
+        # Exercise both real helpers, substituting POSIX syscalls only for this final sync.
+        with monkeypatch.context() as m:
+            m.setattr(durable_fs, "os", posix)
+            m.setattr(durable_fs, "_fsync_parent_directory", inner)
+            durable_fs.fsync_parent_directory(path)
+
+    outer = MagicMock(side_effect=sync_decision)
+    monkeypatch.setattr(a.mod, "fsync_parent_directory", outer)
+    report = a.run(a.row(), a.row("C", False))
+    outer.assert_called_once_with(store.decision)
+    inner.assert_called_once_with(store.decision)
+    assert Path(inner.call_args.args[0]).parent == store.decision.parent == a.snapshots
+    posix.open.assert_called_once_with(str(a.snapshots), posix.O_RDONLY)
+    posix.fsync.assert_called_once_with(71)
+    posix.close.assert_called_once_with(71)
+    assert report["persisted"] and report["publish_confirmed"] and report["disk_state"] == "confirmed"
+    assert report.get("durability_warning") == ("directory_sync_failed" if sync_error else None)
+    loaded = a.mod.load_contradictions()
+    assert loaded["publish_confirmed"] and loaded["run_id"] == report["run_id"]
 
 
 def test_committed_switch_cannot_be_reported_as_failed(audit_case, monkeypatch):

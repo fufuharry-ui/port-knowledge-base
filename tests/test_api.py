@@ -2394,3 +2394,58 @@ def test_p6_search_environment_override_restores_dynamic_lookup(monkeypatch):
     monkeypatch.setattr(os, "environ", {"SEARCH_MODEL": "next"})
     current_model = search_module.os.environ.get("SEARCH_MODEL")
     assert current_model == "next"
+
+
+def test_p6r2_search_environment_patch_dict_uses_current_host(monkeypatch):
+    import os
+    import scripts.search as search_module
+
+    monkeypatch.setattr(os, "environ", {"SEARCH_MODEL": "old"})
+    proxy = search_module.os.environ
+    host = {"SEARCH_MODEL": "current", "COMPILE_TIMEOUT_SECONDS": "90"}
+    monkeypatch.setattr(os, "environ", host)
+    with patch.dict(proxy, {"SEARCH_MODEL": "temporary"}, clear=True):
+        assert host == {"SEARCH_MODEL": "temporary"}
+        proxy["RELATE_MODEL"] = "audit"
+        assert host["RELATE_MODEL"] == "audit"
+        del proxy["RELATE_MODEL"]
+        assert "RELATE_MODEL" not in host
+    assert proxy.copy() == host == {"SEARCH_MODEL": "current", "COMPILE_TIMEOUT_SECONDS": "90"}
+    assert len(proxy) == 2 and set(proxy) == set(host)
+    assert proxy.setdefault("COMPILE_TIMEOUT_SECONDS", "999") == "90"
+    assert proxy.setdefault("compile_transaction_dir", "local") is None
+    assert "compile_transaction_dir" not in host
+    assert proxy.setdefault("RELATE_MODEL", "audit") == host["RELATE_MODEL"] == "audit"
+
+
+def test_p6r2_search_environment_nested_patch_restores_outer(monkeypatch):
+    import os
+    import scripts.search as search_module
+
+    host = {"SEARCH_MODEL": "host"}
+    monkeypatch.setattr(os, "environ", host)
+    outer = {"SEARCH_MODEL": "outer"}
+    inner = {"SEARCH_MODEL": "inner"}
+    with patch("scripts.search.os.environ", outer):
+        assert search_module.os.environ is outer
+        with patch("scripts.search.os.environ", inner):
+            assert search_module.os.environ is inner
+            assert os.environ is host
+        assert search_module.os.environ is outer
+    monkeypatch.setattr(os, "environ", {"SEARCH_MODEL": "next"})
+    assert search_module.os.environ["SEARCH_MODEL"] == "next"
+
+
+def test_p6r2_search_environment_monkeypatch_undo_tracks_replacement(monkeypatch):
+    import os
+    import scripts.search as search_module
+
+    host = {"SEARCH_MODEL": "before"}
+    monkeypatch.setattr(os, "environ", host)
+    with monkeypatch.context() as local:
+        local.setattr(search_module.os, "environ", {"SEARCH_MODEL": "local"})
+        assert search_module.os.environ["SEARCH_MODEL"] == "local"
+        assert os.environ is host
+    assert search_module.os.environ["SEARCH_MODEL"] == "before"
+    monkeypatch.setattr(os, "environ", {"SEARCH_MODEL": "after"})
+    assert search_module.os.environ["SEARCH_MODEL"] == "after"

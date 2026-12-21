@@ -162,8 +162,9 @@ def scan_orphans(base, doc_id=None):
                 script = fp.partition("|")[0].replace("\\", "/")
                 probe = processes.ProcessIdentity(0, 0, "", str(base),
                     "scripts.compile|" + (doc_id or fp.rpartition("|")[2]), 0, "")
-                compiler = (script in ("scripts.compile", "scripts.relate", "scripts/compile.py")
-                            or script.endswith("/scripts/compile.py"))
+                compiler = (script in ("scripts.compile", "scripts.relate",
+                                       "scripts/compile.py", "scripts/relate.py")
+                            or script.endswith(("/scripts/compile.py", "/scripts/relate.py")))
                 if (processes._is_recorded_tree_fingerprint(probe, fp) or
                         (compiler and (not doc_id or doc_id in cmdline[1:]))):
                     require(realpath_norm(proc.cwd()) != realpath_norm(base), "orphan_compiler")

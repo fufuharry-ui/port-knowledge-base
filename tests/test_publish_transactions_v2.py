@@ -180,6 +180,7 @@ def test_existing_seed_never_replaced(tmp_path):
 @pytest.mark.parametrize("command", [
     ["-m", "scripts.compile"], ["scripts/compile.py"],
     [r"C:\kb\scripts\compile.py"], ["-m", "scripts.relate"],
+    ["scripts/relate.py"], [r"C:\kb\scripts\relate.py"],
 ])
 @pytest.mark.parametrize("doc_id", [None, "doc_A"])
 def test_p6_orphan_with_tail_flags(tmp_path, monkeypatch, command, doc_id):

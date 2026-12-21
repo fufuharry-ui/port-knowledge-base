@@ -3,7 +3,7 @@ import json
 import logging
 import os
 import re
-from collections import ChainMap
+from collections.abc import MutableMapping
 import threading
 from contextlib import asynccontextmanager, contextmanager, redirect_stdout
 import io
@@ -136,8 +136,26 @@ except Exception:
     pass
 
 
-class _SearchEnvironment(ChainMap):
-    """Scope the frozen search loader's setdefault calls to non-transaction settings."""
+class _SearchEnvironment(MutableMapping):
+    """Follow the current host environment without seeding transaction settings."""
+
+    def __getitem__(self, key):
+        return os.environ[key]
+
+    def __setitem__(self, key, value):
+        os.environ[key] = value
+
+    def __delitem__(self, key):
+        del os.environ[key]
+
+    def __iter__(self):
+        return iter(os.environ)
+
+    def __len__(self):
+        return len(os.environ)
+
+    def copy(self):
+        return os.environ.copy()
 
     def setdefault(self, key, default=None):
         if key.upper() in COMPILE_KEYS:
@@ -146,23 +164,8 @@ class _SearchEnvironment(ChainMap):
 
 
 class _SearchOS:
-    _override = None
-
-    @property
-    def environ(self):
-        if self._override is not None:
-            return self._override
-        return _SearchEnvironment(os.environ)
-
-    # Keep explicit replacements local to the search proxy. Removing an
-    # override must resume live lookup, even if os.environ itself changed.
-    @environ.setter
-    def environ(self, mapping):
-        self._override = mapping
-
-    @environ.deleter
-    def environ(self):
-        self._override = None
+    def __init__(self):
+        self.environ = _SearchEnvironment()
 
     def __getattr__(self, key):
         return getattr(os, key)

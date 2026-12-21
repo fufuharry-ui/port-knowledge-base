@@ -41,6 +41,7 @@ def isolate_api_originals(tmp_path, monkeypatch):
     )
     originals = tmp_path / "originals"
     originals.mkdir()
+    (tmp_path / "wiki").mkdir(exist_ok=True)
     monkeypatch.setattr(api_mod, "ORIGINALS_DIR", originals)
     monkeypatch.setattr(api_mod, "RAW_DIR", tmp_path / "raw")
     # E005 Task 10:两阶段上传的 catalog 去重经 _load_index 读 INDEX_FILE;

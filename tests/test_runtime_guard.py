@@ -211,3 +211,27 @@ def test_instance_lock_acquire_fails_closed_on_parent_fsync_failure(
     lock = ApiInstanceLock(tmp_path / ".runtime" / "api-instance.lock")
     with pytest.raises(OSError, match="simulated parent fsync failure"):
         lock.acquire()
+
+
+@pytest.mark.parametrize("value", [
+    ".", "..", ".runtime", "meta/published/a", "originals", "wiki/nested", "raw",
+    ".runtime/upload-intake", ".runtime/job-receipts/accepted", ".runtime/api-instance.lock",
+    ".runtime/publish-bootstrap-intent.yaml/tx", ".runtime/consistency-snapshots",
+    ".runtime/bootstrap-seed-x.yaml/tx", ".port-kb-txn-locks/a", "x/.port-kb-txn-locks",
+])
+def test_rejects_unsafe_transaction_directory_without_creating_paths(tmp_path, value):
+    with pytest.raises(ValueError, match="COMPILE_TRANSACTION_DIR"):
+        load_compile_runtime_config(tmp_path, {"COMPILE_TRANSACTION_DIR": value})
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_config_overlay_is_per_library(tmp_path, monkeypatch):
+    (tmp_path / ".env").write_text(
+        "COMPILE_TRANSACTION_DIR=tx\nCOMPILE_TIMEOUT_SECONDS=100\n"
+        "COMPILE_TERMINATION_GRACE_SECONDS=3\n")
+    monkeypatch.setenv("COMPILE_TIMEOUT_SECONDS", "200")
+    assert load_compile_runtime_config(tmp_path).timeout_seconds == 200
+    cfg = load_compile_runtime_config(tmp_path, {"COMPILE_TIMEOUT_SECONDS": "300"})
+    assert (cfg.timeout_seconds, cfg.termination_grace_seconds) == (300, 3)
+    assert cfg.transaction_dir == tmp_path / "tx"
+    assert load_compile_runtime_config(tmp_path / "other").termination_grace_seconds == 5

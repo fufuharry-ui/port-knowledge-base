@@ -23,6 +23,7 @@ from scripts.lint import Linter
 
 @pytest.fixture(autouse=True)
 def isolated_lint_log(tmp_path, monkeypatch):
+    (tmp_path / "wiki").mkdir(exist_ok=True)
     repo_log = Path(__file__).resolve().parents[1] / "wiki" / "log.md"
     before = sha256(repo_log.read_bytes()).hexdigest()
     monkeypatch.setattr(logger_mod, "global_logger", logger_mod.ActivityLogger(tmp_path / "wiki"))

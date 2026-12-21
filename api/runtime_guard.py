@@ -5,7 +5,10 @@
 """
 from __future__ import annotations
 
+import hashlib
 import os
+import stat
+from contextlib import ExitStack, contextmanager
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -58,6 +61,79 @@ def _parse_bounded_int(
     return value
 
 
+COMPILE_KEYS = {ENV_TRANSACTION_DIR, ENV_TIMEOUT_SECONDS, ENV_TERMINATION_GRACE_SECONDS}
+
+
+def realpath_norm(path: Path | str) -> Path:
+    return Path(os.path.normcase(os.path.realpath(str(path))))
+
+
+def redirected(path: Path) -> bool:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
+def overlaps(left: Path, right: Path) -> bool:
+    return left.is_relative_to(right) or right.is_relative_to(left)
+
+
+def txn_lock_path(txn_dir: Path) -> Path:
+    norm = realpath_norm(txn_dir)
+    digest = hashlib.sha256(str(norm).encode("utf-8")).hexdigest()[:32]
+    return norm.parent / ".port-kb-txn-locks" / f"txn-{digest}.lock"
+
+
+def validate_transaction_dir(base_dir: Path, txn_dir: Path) -> Path:
+    """Check lexical reservations and their physical destinations, without creating either."""
+    base = realpath_norm(base_dir)
+    runtime = base_dir / ".runtime"
+    t = realpath_norm(txn_dir)
+    lock = txn_lock_path(t)
+    reserved = [base_dir / name for name in ("originals", "raw", "wiki", "meta")]
+    reserved += [runtime / name for name in (
+        "upload-intake", "job-receipts", "consistency-snapshots",
+        "api-instance.lock", "publish-bootstrap-intent.yaml",
+    )]
+    if runtime.is_dir():
+        reserved.extend(p for p in runtime.iterdir()
+                        if p.name.casefold().startswith("bootstrap-seed-"))
+    bad = ValueError("unsafe COMPILE_TRANSACTION_DIR")
+    if (t == t.parent or base.is_relative_to(t) or t == realpath_norm(runtime)
+            or redirected(lock.parent) or redirected(lock) or overlaps(t, lock.parent)
+            or redirected(runtime / "api-instance.lock")):
+        raise bad
+    for candidate in (Path(os.path.abspath(txn_dir)), t, lock):
+        parts = [part.casefold() for part in candidate.parts]
+        if (".port-kb-txn-locks" in (parts[:-2] if candidate == lock else parts)
+                or any(a == ".runtime" and b.startswith("bootstrap-seed-")
+                       for a, b in zip(parts, parts[1:]))):
+            raise bad
+        for path in reserved:
+            if overlaps(candidate, realpath_norm(path)) or overlaps(candidate, path.absolute()):
+                raise bad
+    if any(overlaps(lock.parent, realpath_norm(path)) for path in reserved):
+        raise bad
+    return t
+
+
+def _file_config(base: Path) -> dict[str, str]:
+    values = {}
+    try:
+        lines = (base / ".env").read_text(encoding="utf-8-sig").splitlines()
+    except FileNotFoundError:
+        return values
+    for line in lines:
+        key, sep, value = line.partition("=")
+        if sep and key.strip() in COMPILE_KEYS:
+            values.setdefault(key.strip(), value.strip().strip("\"'"))
+    return values
+
+
 def load_compile_runtime_config(
     base_dir: Path, env: Mapping[str, str] | None = None
 ) -> CompileRuntimeConfig:
@@ -69,8 +145,7 @@ def load_compile_runtime_config(
     - 非法值抛出命名对应环境变量的 ValueError。
     """
     base_dir = Path(base_dir)
-    if env is None:
-        env = os.environ
+    env = {**_file_config(base_dir), **os.environ, **(env or {})}
 
     runtime_root = base_dir / ".runtime"
 
@@ -83,6 +158,7 @@ def load_compile_runtime_config(
     else:
         transaction_dir = runtime_root / "compile-transactions"
 
+    validate_transaction_dir(base_dir, transaction_dir)
     return CompileRuntimeConfig(
         transaction_dir=transaction_dir,
         upload_intake_dir=runtime_root / "upload-intake",
@@ -137,6 +213,35 @@ class ApiInstanceLock:
 
     def __exit__(self, exc_type, exc_value, traceback) -> None:
         self.release()
+
+
+class TxnDirLock(ApiInstanceLock):
+    """Never unlink a lock file. Other waiters must see the same inode."""
+
+    def __init__(self, txn_dir: Path):
+        self.transaction_dir = realpath_norm(txn_dir)
+        super().__init__(txn_lock_path(self.transaction_dir))
+
+    def acquire(self):
+        if redirected(self._path.parent) or redirected(self._path):
+            raise RuntimeError("unsafe_transaction_lock")
+        super().acquire()
+
+
+@contextmanager
+def library_locks(base: Path, *directories: Path):
+    paths = [validate_transaction_dir(base, d) for d in directories]
+    if any(overlaps(a, b) for i, a in enumerate(paths) for b in paths[i+1:]):
+        raise ValueError("overlapping_transaction_directories")
+    owner = realpath_norm(base)
+    with ExitStack() as stack:
+        api_lock = stack.enter_context(ApiInstanceLock(base / ".runtime/api-instance.lock"))
+        locks = [stack.enter_context(TxnDirLock(p)) for p in sorted(paths, key=str)]
+        if owner != realpath_norm(base) or paths != [
+            validate_transaction_dir(base, d) for d in directories
+        ]:
+            raise RuntimeError("directory_changed")
+        yield api_lock, locks
 
 
 class ServiceReadiness:

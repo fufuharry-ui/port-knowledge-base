@@ -31,7 +31,8 @@ import portalocker
 
 from api.publish_binding import (
     EXTERNAL, INTENT, LOCAL, PublishError, bootstrap_intent, entries, evaluate_library_mode,
-    local_binding, present, require, token,
+    local_binding, present, require, token, classify_v2_evidence, held_library_lock_scope,
+    validate_v2_transaction_dir,
 )
 from api.publish_store import verify_static
 from api.publish_transactions import (
@@ -230,12 +231,16 @@ def _readonly(base, cfg, job_id):
         op = local_binding(base).get("rebind_intent")
         if op:
             print("rebind:", op["operation_id"], op["phase"])
-    mode = evaluate_library_mode(base, cfg)
+    evidence = classify_v2_evidence(base, cfg)
+    mode = evidence.mode
     print("library_mode:", mode)
     if mode == "v1":
         return _cmd_verify(base, cfg, job_id) if job_id else _cmd_inspect(base, cfg)
     found = False
-    for folder in entries(t) if t.is_dir() else []:
+    if evidence.staging or evidence.cleanup or evidence.probes:
+        print("pending recovery")
+        return 1
+    for folder in evidence.folders:
         if folder.name == EXTERNAL:
             continue
         if folder.name.startswith(".staging-v2-") and not present(folder / "manifest.yaml"):
@@ -271,18 +276,25 @@ def main(argv: list[str] | None = None) -> int:
         if args.command in ("inspect", "verify"):
             return _readonly(base, cfg, job_id)
         t = cfg.transaction_dir
-        with library_locks(base, t):
-            mode = evaluate_library_mode(base, cfg)
+        validate_v2_transaction_dir(base, t)
+        with library_locks(base, t), held_library_lock_scope(base, t):
+            evidence = classify_v2_evidence(base, cfg)
+            mode = evidence.mode
             if mode == "v1":
                 if job_id:
                     return _cmd_recover(base, cfg, job_id)
                 return _cmd_cleanup_terminal(base, cfg)
             if job_id:
                 if mode == "v2_initializing":
-                    require(bootstrap_intent(base, t)["bootstrap_job_id"] == job_id, "wrong_job")
+                    require(bootstrap_intent(base, t)["bootstrap_job_id"] == job_id
+                            and not evidence.probes and not entries(cfg.upload_intake_dir)
+                            and all(p.name in (job_id, ".staging-v2-" + job_id)
+                                    for p in evidence.folders), "wrong_job")
                 else:
-                    require(any(load_any_manifest(p).job_id == job_id
-                                for p in entries(t) if p.is_dir()), "unknown_job")
+                    jobs = {load_any_manifest(p).job_id for p in evidence.folders}
+                    jobs.update(x["job_id"] for x in (evidence.staging, evidence.cleanup) if x)
+                    require(jobs == {job_id} and not evidence.probes
+                            and not entries(cfg.upload_intake_dir), "unknown_job")
             print("library_mode:", recover_library(base, cfg, terminal_only=not job_id))
             return 0
     except Exception as exc:

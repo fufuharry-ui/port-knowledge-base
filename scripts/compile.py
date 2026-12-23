@@ -34,6 +34,10 @@ from pathlib import Path
 
 import yaml
 
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from api.publish_binding import guard_writer
+
 if __package__:
     from . import relate
     from .model_errors import is_quota_error
@@ -64,7 +68,9 @@ def _load_env():
         for line in env_file.read_text(encoding="utf-8").splitlines():
             if "=" in line and not line.startswith("#"):
                 k, v = line.split("=", 1)
-                os.environ.setdefault(k.strip(), v.strip())
+                if k.strip() in {"OPENAI_API_KEY", "OPENAI_BASE_URL", "COMPILE_MODEL",
+                                  "RELATE_MODEL", "ONTOLOGY_MODEL"}:
+                    os.environ.setdefault(k.strip(), v.strip())
 
 def get_llm_client():
     """初始化 OpenAI 客户端，支持自定义 base_url"""
@@ -130,6 +136,7 @@ SUMMARY_SCHEMA = """{
 }"""
 
 
+@guard_writer
 def compile_summary(client, doc_id: str, text: str, model: str) -> dict:
     print(f"  [Step A] 生成结构化摘要 (模型: {model})...")
     # 长文档截断（保留前 6W 字符，约对应 40K token）
@@ -173,6 +180,7 @@ ONTOLOGY_SCHEMA = """{
 }"""
 
 
+@guard_writer
 def compile_ontology(client, doc_id: str, text: str,
                      summary: dict, model: str) -> dict:
     print(f"  [Step B] 抽取本体关键词 (模型: {model})...")
@@ -225,6 +233,7 @@ def _get_existing_terms() -> list[str]:
     return [t for t in terms if t]
 
 
+@guard_writer
 def _update_global_ontology(new_nodes: list):
     """将新节点合并到全局本体为**真树**(消除顶层孤儿)。
 
@@ -251,6 +260,7 @@ def _update_global_ontology(new_nodes: list):
 
 # ─── Step C：更新全局索引 ────────────────────────────────────────────────────
 
+@guard_writer
 def update_index(doc_id: str, meta: dict, summary: dict, ontology: dict):
     print("  [Step C] 更新全局索引...")
     index = _load_yaml(INDEX_FILE, {"documents": []})
@@ -288,6 +298,7 @@ def _load_yaml(path: Path, default) -> dict:
     return default
 
 
+@guard_writer
 def _update_meta_status(doc_id: str, status: str, error: str = ""):
     meta_path = RAW_DIR / f"{doc_id}.meta.yaml"
     if meta_path.exists():
@@ -323,6 +334,7 @@ def timed_step(stage):
         print(f"  [TIME] {stage} {time.perf_counter() - start:.3f}s")
 
 
+@guard_writer
 def compile_doc(doc_id: str, client, compile_model: str,
                 ontology_model: str, *, relate_model: str | None = None) -> bool:
     """编译单个文档，返回是否成功"""
@@ -367,6 +379,7 @@ def compile_doc(doc_id: str, client, compile_model: str,
 
 # ─── 入口 ────────────────────────────────────────────────────────────────────
 
+@guard_writer
 def main():
     _load_env()
     compile_model = os.environ.get("COMPILE_MODEL", "gpt-4o")
@@ -399,4 +412,9 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    if "pkb_compile_start_pipe" in sys._xoptions:
+        from api.publish_engine import controlled_worker
+        with controlled_worker(BASE_DIR, sys.argv[1:], globals(), relate):
+            sys.exit(main())
+    else:
+        sys.exit(main())

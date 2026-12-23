@@ -3,28 +3,26 @@ import requests
 from pathlib import Path
 
 
-def _load_dot_env():
-    """Load .env from project root (same logic as app/config.py)."""
-    env_file = Path(__file__).parent.parent / ".env"
-    if not env_file.exists():
-        return
-    for line in env_file.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        k, v = line.split("=", 1)
-        os.environ.setdefault(k.strip(), v.strip())
-
-
-# Load .env before reading any env vars
-_load_dot_env()
+def _embedding_config():
+    config = {}
+    try:
+        lines = (Path(__file__).parent.parent / ".env").read_text(encoding="utf-8-sig").splitlines()
+    except FileNotFoundError:
+        lines = []
+    for line in lines:
+        key, sep, value = line.partition("=")
+        if sep and key.strip().startswith("EMBEDDING_"):
+            config.setdefault(key.strip(), value.strip())
+    config.update({k: v for k, v in os.environ.items() if k.startswith("EMBEDDING_")})
+    return config
 
 
 class EmbeddingClient:
     def __init__(self):
-        self.api_key = os.environ.get("EMBEDDING_API_KEY", "")
-        self.base_url = os.environ.get("EMBEDDING_BASE_URL", "https://api.openai.com/v1")
-        self.model = os.environ.get("EMBEDDING_MODEL_NAME", "text-embedding-3-small")
+        config = _embedding_config()
+        self.api_key = config.get("EMBEDDING_API_KEY", "")
+        self.base_url = config.get("EMBEDDING_BASE_URL", "https://api.openai.com/v1")
+        self.model = config.get("EMBEDDING_MODEL_NAME", "text-embedding-3-small")
 
         if not self.api_key:
             raise RuntimeError(

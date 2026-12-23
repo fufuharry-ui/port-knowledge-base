@@ -1,4 +1,4 @@
-"""Publication journal and restart engine. No online v2 writer is enabled here."""
+"""Publication journal and restart engine. Online and restart paths share the same disk proofs."""
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, fields, replace
@@ -8,6 +8,10 @@ import re
 import secrets
 import shutil
 
+import os
+import threading
+import time
+
 import psutil
 
 from api import compile_transactions as v1, durable_fs as fs, process_tree as processes
@@ -15,7 +19,7 @@ from api import publish_store as store
 from api.publish_binding import (
     INTENT, LOCAL, EXTERNAL, PublishError, bootstrap_intent, canonical, digest_ok,
     entries, evaluate_library_mode, external_binding, local_binding, parse_yaml, present, read, require,
-    token,
+    token, STAGING_INTENT, CLEANUP_INTENT, classify_v2_evidence, validate_v2_transaction_dir,
 )
 from api.runtime_guard import library_locks, load_compile_runtime_config, realpath_norm, redirected
 
@@ -62,6 +66,83 @@ class ManifestV2:
     cleanup_verified: bool = False
 
 
+    base_generation_id: str | None = None
+    base_generation_sha256: str | None = None
+    reserved_generation_id: str | None = None
+    reserved_doc_version_id: str | None = None
+    reserved_compile_id: str | None = None
+    reservation_prev_sha256: str | None = None
+    reservation_watermark: dict | None = None
+    reservation_committed: bool | None = None
+    error_code: str | None = None
+    sandbox_relpath: str | None = None
+
+
+EXTENDED = {f.name for f in fields(ManifestV2)[26:]}
+LEGACY = {f.name for f in fields(ManifestV2)[:26]}
+PUBLISH_STATE_LOCK = threading.RLock()
+_CLEANING = {}
+
+
+def manifest_is_extended(m):
+    return any(getattr(m, name) is not None for name in EXTENDED)
+
+
+def serialize_v2_manifest(m):
+    data = asdict(m)
+    return data if manifest_is_extended(m) else {k:v for k,v in data.items() if k in LEGACY}
+
+
+def _claims(job, kind, doc, gen, version, compile_id):
+    paths = []
+    if kind == "upload":
+        paths.append(f"versions/{doc}/{version}")
+    if kind != "delete":
+        paths.append(f"derived/{doc}/{version}/{compile_id}")
+    paths.append(f"generations/{gen}")
+    return [store.claim(job, str(i), path) for i, path in enumerate(paths)]
+
+
+def _validate_extended(m):
+    require(m.kind in {"upload", "delete", "recompile"} and
+            store.number(m.base_generation_id, "G") and digest_ok(m.base_generation_sha256)
+            and digest_ok(m.reservation_prev_sha256) and type(m.reservation_committed) is bool
+            and m.sandbox_relpath == m.job_id + "/sandbox"
+            and not m.reused_existing_seed and all(v is None for v in (
+                m.seed_mode, m.operation_id, m.initial_registry_sha256, m.initial_allocations_sha256,
+                m.initial_allocations_bytes_len, m.initial_allocations_line_count)), "invalid_extension")
+    wm = m.reservation_watermark
+    require(isinstance(wm, dict) and set(wm) == set(m.ledger_watermark)
+            and digest_ok(wm["prefix_sha256"]) and all(type(wm[k]) is int and wm[k] >= 0
+            for k in ("bytes_len", "line_count")), "invalid_watermark")
+    a, r = m.allocation_committed, m.reservation_committed
+    rollback = m.state in {"ROLLBACKING", "ROLLED_BACK"}
+    if rollback:
+        require(m.error_code in store.PUBLIC_CODES and (not r or a) and
+                (a == r or m.kind == "upload"), "invalid_rollback")
+    else:
+        require(a == r == (m.state != "PREPARED") and m.error_code is None, "invalid_flags")
+    if m.state != "COMMITTED":
+        require(m.generation_id is m.generation_sha256 is m.seed_sha256 is None
+                and not m.publish_applied, "premature_commit")
+    else:
+        require(m.generation_id == m.reserved_generation_id, "wrong_generation")
+    done = m.state == "ROLLED_BACK"
+    require(m.allocated_ids == ([m.doc_id] if m.kind == "upload" and (not done or a) else []))
+    if done and not r:
+        require(m.reserved_generation_id is m.reserved_compile_id is m.reserved_doc_version_id is None
+                and not m.owned_claims)
+        return
+    require(store.number(m.reserved_generation_id, "G") > store.number(m.base_generation_id, "G"))
+    if m.kind == "delete":
+        require(m.reserved_doc_version_id is m.reserved_compile_id is None)
+    else:
+        store.number(m.reserved_compile_id, "C")
+        store.number(m.reserved_doc_version_id, "V")
+    require(m.owned_claims == _claims(m.job_id, m.kind, m.doc_id, m.reserved_generation_id,
+                                     m.reserved_doc_version_id, m.reserved_compile_id), "wrong_claims")
+
+
 def _validate(m):
     require(type(m.schema_version) is int and m.schema_version == 2 and token(m.job_id)
             and token(m.library_id) and m.kind in store.KINDS
@@ -103,7 +184,9 @@ def _validate(m):
     else:
         require(m.rollback_mode is None, "invalid_rollback")
     if m.kind not in PROCESS_KINDS:
-        require(m.process is None and m.state not in ("SCHEDULED", "RUNNING"), "invalid_process")
+        synchronous = m.kind == "delete" and manifest_is_extended(m) and m.state == "RUNNING"
+        require(m.process is None and (synchronous or m.state not in ("SCHEDULED", "RUNNING")),
+                "invalid_process")
     elif m.state in ("RUNNING", "COMMITTED"):
         require(m.process is not None, "missing_process")
     if m.process is not None:
@@ -111,19 +194,25 @@ def _validate(m):
         record = v1._parse_process(m.process)
         require(record and record.command_fingerprint == f"scripts.compile|{m.doc_id}"
                 and Path(record.cwd).is_absolute() and record.executable, "invalid_process")
+    if manifest_is_extended(m):
+        _validate_extended(m)
+    else:
+        require(m.kind == "bootstrap" or m.state != "COMMITTED", "legacy_commit")
     return m
 
 
 def load_v2_manifest(folder):
     try:
         data = read(folder / "manifest.yaml")
-        require(set(data) == {f.name for f in fields(ManifestV2)}, "invalid_manifest_fields")
+        require(set(data) in (LEGACY, LEGACY | EXTENDED), "invalid_manifest_fields")
         m = _validate(ManifestV2(**data))
+        require(set(data) == LEGACY or manifest_is_extended(m) or m.state != "COMMITTED",
+                "ambiguous_commit")
         quarantine = re.fullmatch(
             rf"\.cleanup-v2-{re.escape(m.library_id[:12])}-{re.escape(m.job_id)}-[a-f0-9]+",
             folder.name)
         require(folder.name == m.job_id or
-                (folder.name == ".staging-v2-" + m.job_id and m.kind == "bootstrap"
+                (folder.name == ".staging-v2-" + m.job_id and (m.kind == "bootstrap" or manifest_is_extended(m))
                  and m.state == "PREPARED") or
                 (quarantine and m.state in TERMINAL and m.cleanup_verified), "manifest_location")
         return m
@@ -138,10 +227,15 @@ def load_any_manifest(folder):
 
 
 def transition(folder, m, state, **changes):
-    require(state in V2_ALLOWED_TRANSITIONS_BY_KIND[m.kind][m.state]
-            and load_v2_manifest(folder) == m, "illegal_transition")
+    allowed = V2_ALLOWED_TRANSITIONS_BY_KIND[m.kind][m.state]
+    if m.kind == "delete" and manifest_is_extended(m):
+        if m.state == "PREPARED":
+            allowed = {"RUNNING", "ROLLBACKING"}
+        elif m.state == "RUNNING":
+            allowed = {"COMMITTED", "ROLLBACKING"}
+    require(state in allowed and load_v2_manifest(folder) == m, "illegal_transition")
     updated = _validate(replace(m, state=state, **changes))
-    fs.durable_write_yaml(folder / "manifest.yaml", asdict(updated))
+    fs.durable_write_yaml(folder / "manifest.yaml", serialize_v2_manifest(updated))
     return updated
 
 
@@ -155,7 +249,7 @@ def scan_orphans(base, doc_id=None):
                     fp = processes.command_fingerprint(cmdline)
                 except psutil.AccessDenied:
                     # Protected system tasks may deny command lines even to administrators.
-                    if proc.name().lower() in ("", "registry", "memcompression", "lsaiso.exe",
+                    if os.name == "nt" and proc.name().lower() in ("", "registry", "memcompression", "lsaiso.exe",
                                                "system", "system idle process"):
                         continue
                     raise
@@ -212,6 +306,7 @@ def bootstrap(base, *, seed_ontology=None, seed_mode=None):
     base = Path(base)
     cfg = load_compile_runtime_config(base)
     t, root = cfg.transaction_dir, base / store.PUB
+    validate_v2_transaction_dir(base, t)
     with library_locks(base, t):
         require(evaluate_library_mode(base, cfg) == "v1" and not entries(t)
                 and not entries(cfg.upload_intake_dir) and not any(v1.find_orphan_compiling_docs(base)), "bootstrap_blocked")
@@ -250,7 +345,7 @@ def bootstrap(base, *, seed_ontology=None, seed_mode=None):
             initial_allocations_line_count=len(ids),
             initial_registry_sha256=store.sha(store.encode({"ids": ids}))))
         staging, folder = t / (".staging-v2-" + job), t / job
-        fs.durable_write_yaml(staging / "manifest.yaml", asdict(m), no_overwrite=True)
+        fs.durable_write_yaml(staging / "manifest.yaml", serialize_v2_manifest(m), no_overwrite=True)
         fs.durable_publish_directory(staging, folder)
         intent = _phase(base, intent, "prepared")
         generation = store.build_bootstrap(root, inv, claims, library, job, digest)
@@ -271,11 +366,14 @@ def bootstrap(base, *, seed_ontology=None, seed_mode=None):
 
 def _row(m):
     committed = m.state == "COMMITTED"
-    return dict(schema_version=2, library_id=m.library_id, job_id=m.job_id, kind=m.kind,
+    row = dict(schema_version=2, library_id=m.library_id, job_id=m.job_id, kind=m.kind,
                 state=m.state, generation_id=m.generation_id if committed else None,
                 generation_sha256=m.generation_sha256 if committed else None,
                 seed_sha256=m.seed_sha256 if committed else None,
                 allocated_ids=m.allocated_ids, ledger_watermark=m.ledger_watermark)
+    if manifest_is_extended(m):
+        row.update({k: getattr(m, k) for k in store.ROW_KEYS_V2_EXT - store.ROW_KEYS_V2_LEGACY})
+    return row
 
 
 def _check_active(base, t, library):
@@ -328,29 +426,10 @@ def _settle(base, t, folder, m):
     _check_active(base, t, m.library_id)
     dest = _receipt(base, m)
     row = _row(m)
-    temps = [p for p in entries(dest.parent) if p.name.startswith(dest.name + ".")
-             and p.suffix == ".tmp" and p.is_file() and not redirected(p)]
-    require(not temps or (not m.cleanup_verified and folder.name == m.job_id),
-            "unexpected_terminal_tmp")
+    temps = _receipt_temps(base, m, row)
     store.verify_static(base, pending=row, allowed_tmp=temps)
     exists = present(dest)
-    if exists:
-        require(read(dest) == row, "receipt_mismatch")
-        # Check every sibling before deleting any. A parsed scalar is also
-        # conflicting evidence, even though it isn't a receipt mapping.
-        for temp in temps:
-            payload = temp.read_bytes()
-            if not payload.strip():
-                continue
-            try:
-                candidate = parse_yaml(payload)
-            except PublishError as exc:
-                if str(exc) == "invalid_yaml":
-                    continue  # torn write
-                raise PublishError("receipt_tmp_conflict") from exc
-            require(candidate == row, "receipt_tmp_conflict")
-    else:
-        require(not m.receipt_persisted and not m.cleanup_verified, "receipt_missing")
+    require(exists or not (m.receipt_persisted or m.cleanup_verified), "receipt_missing")
     for p in temps:
         fs.durable_unlink(p)
     if not exists:
@@ -358,9 +437,16 @@ def _settle(base, t, folder, m):
     if not m.cleanup_verified:
         m = replace(m, publish_applied=m.state == "COMMITTED", receipt_persisted=True,
                     cleanup_verified=True)
-        fs.durable_write_yaml(folder / "manifest.yaml", asdict(m))
+        fs.durable_write_yaml(folder / "manifest.yaml", serialize_v2_manifest(m))
     verify_terminal(base, t, folder, m)
-    _quarantine(folder, m)
+    if m.kind == "bootstrap":
+        _quarantine(folder, m)
+    else:
+        name = (f".cleanup-v2-{m.library_id[:12]}-{m.job_id}-{secrets.token_hex(4)}"
+                if folder.name == m.job_id else folder.name)
+        intent = dict(_intent_header(base, m), phase="quarantine_cleanup", name=name, row=row)
+        fs.durable_write_yaml(base / CLEANUP_INTENT, intent, no_overwrite=True)
+        _finish_quarantine(base, t, intent)
 
 
 def _drop_intent(base, intent):
@@ -529,7 +615,7 @@ def _apply_registry(root, ledger, allocated_ids):
     return ids
 
 
-def _rollback(base, cfg, folder, m):
+def _legacy_rollback(base, cfg, folder, m):
     root = base / store.PUB
     ledger, allocated = _allocation(root, m)
     _stop_recorded(base, cfg, m)
@@ -548,51 +634,517 @@ def _rollback(base, cfg, folder, m):
                       allocated_ids=finished.allocated_ids)
 
 
-def _forward_commit(base, m):
+def prepare_manifest(base, kind, doc):
+    require(kind in {"upload", "recompile", "delete"} and token(doc), "invalid_operation")
     root = base / store.PUB
+    row = store.verify_static(base, strict_accepted=True)
     ledger = (root / "id_allocations.jsonl").read_bytes()
-    row = _row(m)
-    store.check_row(row, m.library_id, ledger)
+    ids = store._verify_registry(root, ledger)
+    res = store.reservation_bytes(root)
     history = store.history_rows(root)
-    if row in history:
-        return  # Already applied, possibly superseded. Never rewind current.
-    require(not m.publish_applied and not m.cleanup_verified and not m.receipt_persisted,
-            "lost_commit_evidence")
-    _allocation(root, m)
-    ids = _apply_registry(root, ledger, m.allocated_ids)
-    store.verify_generation(root, row, ids)
-    current = read(root / "current.yaml")
-    require(current in (history[-1], row) and all(
-        r["generation_id"] != m.generation_id and r["job_id"] != m.job_id for r in history))
-    if current != row:
-        fs.durable_write_yaml(root / "current.yaml", row)
-    fs.durable_write_bytes(root / "applied_history.yaml", store.encode(history + [row]))
+    gens = [store.number(h["generation_id"], "G") for h in history]
+    compiles = []
+    for h in history:
+        docs = store.generation(root, h)["documents"]
+        if doc in docs and "compile_id" in docs[doc]:
+            compiles.append(store.number(docs[doc]["compile_id"], "C"))
+    for line in res.splitlines():
+        entry = json.loads(line)
+        gens.append(store.number(entry["generation_id"], "G"))
+        if entry["doc_id"] == doc and entry["compile_id"]:
+            compiles.append(store.number(entry["compile_id"], "C"))
+    if kind == "upload":
+        require(doc not in ids, "doc_id_reused")
+    else:
+        require(doc in docs and docs[doc]["status"] != "deleted", "document_missing")
+    job = secrets.token_hex(16)
+    gen = "G" + str(max(gens) + 1)
+    version = compile_id = None
+    if kind != "delete":
+        version = "V1" if kind == "upload" else docs[doc]["doc_version_id"]
+        compile_id = "C" + str(max(compiles, default=0) + 1)
+    allocated = [doc] if kind == "upload" else []
+    m = ManifestV2(job, row["library_id"], kind, "PREPARED",
+        _claims(job, kind, doc, gen, version, compile_id), allocated, store.sha(ledger),
+        store.watermark(ledger + store.ledger_bytes(allocated)), doc_id=doc,
+        base_generation_id=row["generation_id"], base_generation_sha256=row["generation_sha256"],
+        reserved_generation_id=gen, reserved_doc_version_id=version, reserved_compile_id=compile_id,
+        reservation_prev_sha256=store.sha(res), reservation_committed=False,
+        sandbox_relpath=job + "/sandbox")
+    return _validate(replace(m, reservation_watermark=store.watermark(res + store.reservation_line(_row(m)))))
+
+
+def _intent_header(base, m):
+    return dict(schema_version=2, library_id=m.library_id, job_id=m.job_id,
+                transaction_dir=local_binding(base)["bound_transaction_dir"])
+
+
+def _manifest_digest(m):
+    return store.sha(json.dumps(serialize_v2_manifest(m), sort_keys=True).encode())
+
+
+def write_staging_intent(base, m):
+    data = dict(_intent_header(base, m), manifest_sha256=_manifest_digest(m))
+    fs.durable_write_yaml(base / STAGING_INTENT, data, no_overwrite=True)
+
+
+def stage_transaction(base, cfg, m):
+    folder = cfg.transaction_dir / m.job_id
+    stage = folder.with_name(".staging-v2-" + m.job_id)
+    require(not entries_except_binding(cfg.transaction_dir) and not present(base / CLEANUP_INTENT))
+    write_staging_intent(base, m)
+    fs.durable_write_yaml(stage / "manifest.yaml", serialize_v2_manifest(m), no_overwrite=True)
+    fs.durable_publish_directory(stage, folder)
+    fs.durable_unlink(base / STAGING_INTENT)
+    return folder
+
+
+def entries_except_binding(t):
+    return [p for p in entries(t) if p.name != EXTERNAL]
+
+
+def _recover_stage(base, cfg, intent):
+    folder = cfg.transaction_dir / intent["job_id"]
+    stage = folder.with_name(".staging-v2-" + folder.name)
+    path = stage if present(stage) else folder
+    store.verify_static(base, strict_accepted=True)
+    complete = present(path / "manifest.yaml")
+    if complete:
+        m = load_v2_manifest(path)
+        require(m.state == "PREPARED" and manifest_is_extended(m) and m.library_id == intent["library_id"]
+                and _manifest_digest(m) == intent["manifest_sha256"])
+        require(_prove_active(base, m)[0] == "A")
+    temps = [p for p in entries(path) if p.name != "manifest.yaml"]
+    for p in temps:
+        require(re.fullmatch(r"manifest\.yaml\.[\w-]+\.tmp", p.name) and p.is_file() and not redirected(p))
+        data = _temporary_content(p)
+        if data is not None:
+            require(isinstance(data, dict) and set(data) == LEGACY | EXTENDED and
+                    _manifest_digest(_validate(ManifestV2(**data)))
+                    == intent["manifest_sha256"], "staging_conflict")
+    require(path == stage or complete or not present(folder), "missing_manifest")
+    for p in temps:
+        fs.durable_unlink(p)
+    if path == stage:
+        if complete:
+            fs.durable_publish_directory(stage, folder)
+        else:
+            stage.rmdir()
+            fs.fsync_parent_directory(stage)
+    fs.durable_unlink(base / STAGING_INTENT)
+
+
+def _verify_allocation_boundary(alloc_disk, m):
+    suffix = store.ledger_bytes([m.doc_id] if m.kind == "upload" else [])
+    before = alloc_disk[:len(alloc_disk)-len(suffix)]
+    require(alloc_disk.endswith(suffix) and store.sha(before) == m.prev_sha256
+            and store.watermark(alloc_disk) == m.ledger_watermark, "allocation_boundary")
+    return before
+
+
+def _boundary(root, m):
+    """Admit only physical prefixes of allocation -> registry -> reservation -> flags."""
+    _validate(m)
+    alloc = store.safe_path(root, "id_allocations.jsonl").read_bytes()
+    res = store.reservation_bytes(root)
+    upload = m.kind == "upload"
+    reserved = store.sha(res) != m.reservation_prev_sha256
+    new_alloc = upload and store.sha(alloc) != m.prev_sha256
+    behind = None
+    if new_alloc or not upload:
+        old = _verify_allocation_boundary(alloc, m)
+        if new_alloc and not reserved and m.state in {"PREPARED", "ROLLBACKING"} and (
+                read(store.safe_path(root, "id_registry.yaml")) != {"ids": [
+                    json.loads(line)["doc_id"] for line in alloc.splitlines()]}):
+            behind = old
+    else:
+        expected = alloc if m.state == "ROLLED_BACK" else alloc + store.ledger_bytes([m.doc_id])
+        require(not reserved and store.watermark(expected) == m.ledger_watermark, "allocation_lost")
+    store._verify_registry(root, alloc if behind is None else behind)
+    if reserved:
+        require(m.reserved_generation_id and
+                store.watermark(res) == m.reservation_watermark and
+                store.sha(store.reservation_previous(res, _row(m))) == m.reservation_prev_sha256,
+                "reservation_boundary")
+    else:
+        require(all(json.loads(line)["job_id"] != m.job_id for line in res.splitlines()))
+        expected = res if m.state == "ROLLED_BACK" else res + store.reservation_line(_row(m))
+        require(store.watermark(expected) == m.reservation_watermark, "reservation_lost")
+    point = "C" if reserved else "B" if new_alloc else "A"
+    if m.state != "PREPARED":
+        require((m.allocation_committed, m.reservation_committed) ==
+                (point != "A", point == "C"), "invalid_boundary")
+    finished = replace(m, state="ROLLED_BACK", allocation_committed=point != "A",
+        reservation_committed=reserved, rollback_mode="allocated" if point != "A" else "unallocated_prepared",
+        ledger_watermark=store.watermark(alloc), reservation_watermark=store.watermark(res),
+        allocated_ids=[m.doc_id] if new_alloc else [], error_code=m.error_code or "interrupted")
+    if not reserved:
+        finished = replace(finished, reserved_generation_id=None, reserved_doc_version_id=None,
+                           reserved_compile_id=None, owned_claims=[])
+    return point, finished, behind
+
+
+def _temporary_content(path):
+    require(not redirected(path) and path.is_file(), "receipt_tmp_conflict")
+    payload = path.read_bytes()
+    if not payload.strip():
+        return None
+    try:
+        data = parse_yaml(payload)
+    except PublishError as exc:
+        if str(exc) == "invalid_yaml":
+            return None
+        raise
+    require(isinstance(data, dict), "receipt_tmp_conflict")
+    return data
+
+
+def _receipt_temps(base, m, row):
+    temps = []
+    for name in ("accepted", "terminal"):
+        expected = row if name == "terminal" else dict(schema_version=2, job_id=m.job_id,
+            kind=m.kind, library_id=m.library_id, state="ACCEPTED")
+        dest = base / store.RECEIPTS / name / (m.job_id + ".yaml")
+        if present(dest):
+            require(read(dest) == expected, "receipt_mismatch")
+        for p in entries(dest.parent):
+            if p.name.startswith(dest.name + ".") and p.suffix == ".tmp":
+                require(_temporary_content(p) in (None, expected), "receipt_tmp_conflict")
+                temps.append(p)
+    return temps
+
+
+def _prove_active(base, m):
+    root = base / store.PUB
+    history = store.history_rows(root)
+    if m.state == "COMMITTED" and _row(m) in history[:-1]:
+        # A superseded manifest proves only its own two prefixes. The full suffix
+        # must already have independent receipts, with current still at the tip.
+        _validate(m)
+        row = _row(m)
+        require(present(_receipt(base, m)), "receipt_missing")
+        alloc = store.safe_path(root, "id_allocations.jsonl").read_bytes()
+        _verify_allocation_boundary(store.checked_prefix(alloc, m.ledger_watermark), m)
+        require(store.sha(store.reservation_previous(store.reservation_bytes(root), row))
+                == m.reservation_prev_sha256, "reservation_boundary")
+        temps = _receipt_temps(base, m, row)
+        current = store.verify_static(base, allowed_tmp=temps, strict_accepted=True)
+        return "C", m, None, current, temps
+    point, finished, behind = _boundary(root, m)
+    row = _row(m if m.state == "COMMITTED" else _validate(finished))
+    ahead = None
+    if m.state == "COMMITTED":
+        if row in history:
+            require(history.count(row) == 1 and history.index(row) >= 1)
+        else:
+            require(not (m.publish_applied or m.cleanup_verified or m.receipt_persisted)
+                    and not present(_receipt(base, m)), "lost_commit_evidence")
+            ahead = row
+    else:
+        require((m.base_generation_id, m.base_generation_sha256) ==
+                (history[-1]["generation_id"], history[-1]["generation_sha256"]), "wrong_base")
+        require(m.state == "ROLLED_BACK" or not present(_receipt(base, m)), "premature_receipt")
+    temps = _receipt_temps(base, m, row)
+    require(not m.receipt_persisted or present(_receipt(base, m)), "receipt_missing")
+    current = store.verify_static(base, pending=row, allowed_tmp=temps, ahead=ahead,
+                                  registry_behind=behind, strict_accepted=True)
+    return point, finished, behind, current, temps
+
+
+def allocate(base, folder, m):
+    root = base / store.PUB
+    require(m.state == "PREPARED" and load_v2_manifest(folder) == m and _prove_active(base, m)[0] == "A")
+    if m.kind == "upload":
+        path = root / "id_allocations.jsonl"
+        ledger = path.read_bytes() + store.ledger_bytes(m.allocated_ids)
+        store.append_ledger(path, ledger)
+        _apply_registry(root, ledger, m.allocated_ids)
+    store.append_ledger(root / store.RESERVATIONS, store.reservation_bytes(root) + store.reservation_line(_row(m)))
+    require(_prove_active(base, m)[0] == "C")
+    # A synchronous DELETE has no process and never queues a scheduled worker.
+    state = "RUNNING" if m.kind == "delete" else "SCHEDULED"
+    return transition(folder, m, state, allocation_committed=True, reservation_committed=True)
+
+
+def _forward_commit(base, m):
+    require(manifest_is_extended(m) and m.state == "COMMITTED" and m.kind != "new_version")
+    root = base / store.PUB
+    row = _row(m)
+    with PUBLISH_STATE_LOCK:
+        current = _prove_active(base, m)[3]
+        history = store.history_rows(root)
+        if row in history:
+            return
+        if current != row:
+            fs.durable_write_yaml(root / "current.yaml", row)
+        fs.durable_write_bytes(root / "applied_history.yaml", store.encode(history + [row]))
+
+
+def _verify_legacy_rollback_eligibility(base, m):
+    root = base / store.PUB
+    require(not manifest_is_extended(m) and m.kind not in {"bootstrap", "new_version"}
+            and not m.owned_claims and not any(present(base / n) for n in (STAGING_INTENT, CLEANUP_INTENT))
+            and not store.reservation_bytes(root), "legacy_evidence_conflict")
+    ledger, allocated = _allocation(root, m)
+    finished = replace(m, state="ROLLED_BACK", ledger_watermark=store.watermark(ledger),
+                       allocated_ids=m.allocated_ids if allocated else [])
+    row = _row(finished)
+    temps = _receipt_temps(base, m, row)
+    require(m.state == "ROLLED_BACK" or not present(_receipt(base, m)))
+    registry = read(root / "id_registry.yaml")
+    behind = None
+    if store.ledger_bytes(registry["ids"]) != ledger:
+        require(allocated and m.allocated_ids and m.kind == "upload")
+        behind = _verify_allocation_boundary(ledger, m)
+    store.verify_static(base, pending=row, registry_behind=behind, allowed_tmp=temps, strict_accepted=True)
+    return temps
+
+
+def _scan_strict_v2_survivors(base, doc_id):
+    scan_orphans(base, doc_id)
+
+
+def stop_v2_recorded_process(base, cfg, m):
+    if not m.process:
+        if m.kind in PROCESS_KINDS and m.state != "PREPARED":
+            _scan_strict_v2_survivors(base, m.doc_id)
+        return
+    identity = processes.ProcessIdentity(**m.process)
+    require(canonical(identity.cwd) == canonical(base), "foreign_process")
+    try:
+        root = psutil.Process(identity.pid)
+        status = processes.verify_process_identity(identity).status
+        if status == "process_gone":
+            return _scan_strict_v2_survivors(base, m.doc_id)
+
+        def check_birth(proc, born):
+            require(abs(proc.create_time() - born) <= processes.CREATE_TIME_TOLERANCE_SECONDS,
+                    "identity_mismatch")
+
+        require(status == "verified", "identity_mismatch")
+        check_birth(root, identity.create_time)
+        handles = []
+        for child in root.children(recursive=True):
+            try:
+                handles.append((child, child.create_time()))
+            except psutil.NoSuchProcess:
+                continue
+        handles.append((root, identity.create_time))
+
+        def signal_captured(targets, *, force):
+            # Preserve descendants-first order even when wait_procs reorders survivors.
+            for proc, born in handles:
+                if proc not in targets:
+                    continue
+                check_birth(psutil.Process(identity.pid), identity.create_time)
+                try:
+                    if proc is not root:
+                        check_birth(psutil.Process(proc.pid), born)
+                    if force:
+                        proc.kill()
+                    else:
+                        proc.terminate()
+                except psutil.NoSuchProcess:
+                    if proc is root:
+                        raise
+
+        grace = cfg.termination_grace_seconds
+        captured = [p for p, _ in handles]
+        signal_captured(captured, force=False)
+        _, alive = psutil.wait_procs(captured, timeout=grace)
+        if alive:
+            signal_captured(alive, force=True)
+            _, alive = psutil.wait_procs(alive, timeout=grace)
+            require(not alive, "survivors_remaining")
+    except psutil.NoSuchProcess:
+        pass
+    except psutil.Error:
+        raise PublishError("process_unconfirmed") from None
+    _scan_strict_v2_survivors(base, m.doc_id)
+
+
+def _safe_remove(path):
+    # The caller proved ownership. Recheck the path after each Windows sharing delay.
+    for attempt in range(6):
+        if attempt:
+            require(not any(redirected(parent) for parent in path.parents), "unsafe_cleanup")
+        require(not redirected(path) and path.is_dir(), "unsafe_cleanup")
+        for p in path.rglob("*"):
+            require(not redirected(p), "unsafe_cleanup")
+        try:
+            shutil.rmtree(path)
+            break
+        except PermissionError as exc:
+            if os.name != "nt" or getattr(exc, "winerror", None) not in (5, 32) or attempt == 5:
+                raise
+            time.sleep(0.01 * 2 ** attempt)
+    fs.fsync_parent_directory(path)
+    require(not present(path), "cleanup_failed")
+
+
+def _delete_with_intent(base, intent, paths):
+    # Caller owns exactly one acquisition. The durable intent outlives the in-memory lease.
+    key = canonical(base)
+    require(key not in _CLEANING and read(base / CLEANUP_INTENT) == intent)
+    _CLEANING[key] = intent
+    PUBLISH_STATE_LOCK.release()
+    try:
+        try:
+            for path in paths:
+                _safe_remove(path)
+        finally:
+            PUBLISH_STATE_LOCK.acquire()
+        require(read(base / CLEANUP_INTENT) == intent)
+        fs.durable_unlink(base / CLEANUP_INTENT)
+    finally:
+        _CLEANING.pop(key, None)
+
+
+def _finish_quarantine(base, t, intent):
+    job = intent["job_id"]
+    row = intent["row"]
+    require(row["job_id"] == job and row["kind"] != "bootstrap" and
+            read(base / store.RECEIPTS / "terminal" / (job + ".yaml")) == row, "wrong_receipt")
+    store.verify_static(base, strict_accepted=True)
+    folder, path = t / job, t / intent["name"]
+    if present(folder):
+        m = load_v2_manifest(folder)
+        require(_row(m) == row and m.cleanup_verified and not present(path), "invalid_quarantine")
+        fs.durable_publish_directory(folder, path)
+    if present(path) and present(path / "manifest.yaml"):
+        require(_row(load_v2_manifest(path)) == row, "foreign_quarantine")
+    _delete_with_intent(base, intent, [path] if present(path) else [])
+
+
+def _cleanup_objects(base, m, existing):
+    root = base / store.PUB
+    targets = []
+    references = set()
+    ids = read(root / "id_registry.yaml")["ids"]
+    for row in store.history_rows(root):
+        references.update(store.verify_generation(root, row, ids))
+    valid = {}
+    for claim in reversed(m.owned_claims):
+        for field in ("building", "target"):
+            rel = claim[field]
+            item = dict(claim_slot=claim["claim_slot"], field=field, path=rel)
+            valid[rel] = item
+            path = store.safe_path(root, rel)
+            if not present(path):
+                continue
+            require(m.reservation_committed and rel not in references, "object_referenced")
+            if not existing or present(path / ".owner.yaml"):
+                store._check_owner(path, dict(job_id=m.job_id, library_id=m.library_id,
+                                   claim_slot=claim["claim_slot"]), field == "building")
+            targets.append(item)
+    if existing:
+        prior = existing["targets"]
+        require(existing["job_id"] == m.job_id and isinstance(prior, list) and prior
+                and all(item == valid.get(item["path"]) and item["path"] not in references
+                        for item in prior) and all(x in prior for x in targets)
+                and len({x["path"] for x in prior}) == len(prior), "wrong_cleanup_targets")
+    elif targets:
+        existing = dict(_intent_header(base, m), phase="object_cleanup", targets=targets)
+        fs.durable_write_yaml(base / CLEANUP_INTENT, existing, no_overwrite=True)
+    if existing:
+        _delete_with_intent(base, existing, [store.safe_path(root, x["path"]) for x in targets])
+
+
+def _rollback(base, cfg, folder, m, code="interrupted"):
+    if not manifest_is_extended(m):
+        for p in _verify_legacy_rollback_eligibility(base, m):
+            fs.durable_unlink(p)
+        return _legacy_rollback(base, cfg, folder, m)
+    point, finished, behind, _, temps = _prove_active(base, m)
+    existing = read(base / CLEANUP_INTENT) if present(base / CLEANUP_INTENT) else None
+    require(not existing or m.state == "ROLLBACKING" and existing["phase"] == "object_cleanup")
+    stop_v2_recorded_process(base, cfg, m)
+    for p in temps:
+        fs.durable_unlink(p)
+    if m.state != "ROLLBACKING":
+        m = transition(folder, m, "ROLLBACKING", rollback_mode=finished.rollback_mode,
+                       allocation_committed=point != "A", reservation_committed=point == "C",
+                       error_code=v1.public_doc_error_code(code))
+    if behind is not None:
+        require(point == "B" and m.kind == "upload")
+        root = base / store.PUB
+        _apply_registry(root, (root / "id_allocations.jsonl").read_bytes(), m.allocated_ids)
+    _prove_active(base, m)
+    _cleanup_objects(base, m, existing)
+    return transition(folder, m, "ROLLED_BACK", **{k:getattr(finished, k) for k in (
+        "allocated_ids", "ledger_watermark", "reservation_watermark", "reserved_generation_id",
+        "reserved_doc_version_id", "reserved_compile_id", "owned_claims")})
+
+
+def verify_online_active(base, cfg):
+    with PUBLISH_STATE_LOCK:
+        lease = _CLEANING.get(canonical(base))
+        ev = classify_v2_evidence(base, cfg, allow_concurrent_quarantine_deletion=bool(
+            lease and lease["phase"] == "quarantine_cleanup"))
+        require(ev.mode == "v2_active" and not ev.staging and not ev.probes and ev.cleanup == lease
+                and len(ev.folders) <= 1, "pending_recovery")
+        if not ev.folders:
+            return store.verify_static(base, strict_accepted=True), None, bool(lease)
+        m = load_v2_manifest(ev.folders[0])
+        require(manifest_is_extended(m) and ev.folders[0].name == m.job_id, "pending_recovery")
+        if lease:
+            require(m.job_id == lease["job_id"] and m.state == "ROLLBACKING")
+        return _prove_active(base, m)[3], m, True
+
+
+def cleanup_intake(cfg, paths=None):
+    directory = cfg.upload_intake_dir
+    paths = entries(directory) if paths is None else paths
+    for p in paths:
+        require(p.parent == directory and p.is_dir() and not redirected(p) and
+                re.fullmatch(r"\.staging-[\w-]+", p.name) and all(
+                    f.is_file() and not redirected(f) for f in entries(p)), "unknown_intake")
+    for p in paths:
+        _safe_remove(p)
 
 
 def recover_library(base, cfg, *, terminal_only=False):
-    """Caller holds the library and transaction locks. S1 always precedes mutation."""
-    mode = evaluate_library_mode(base, cfg)
-    t = cfg.transaction_dir
-    if mode == "v1":
-        return mode
-    if mode == "v2_initializing_orphan_seed":
-        require(not terminal_only, "bootstrap_pending")
-        for seed in (base / ".runtime").glob("bootstrap-seed-*.yaml"):
-            fs.durable_unlink(seed)
-        return evaluate_library_mode(base, cfg)
-    if mode == "v2_initializing":
-        require(not terminal_only, "bootstrap_pending")
-        return _recover_bootstrap(base, t)
-    folders = [p for p in entries(t) if p.name != EXTERNAL]
-    require(len(folders) <= 1, "multiple_transactions")
-    for folder in folders:
-        m = load_v2_manifest(folder)
-        require(m.kind != "bootstrap", "bootstrap_missing_intent")
-        if m.state not in TERMINAL:
-            require(not terminal_only, "active_transaction")
-            m = _rollback(base, cfg, folder, m)
-        if m.state == "COMMITTED":
-            _forward_commit(base, m)
-        _settle(base, t, folder, m)
-    store.verify_static(base)
-    return "v2_active"
+    """Only a caller holding the two library locks can perform restart recovery."""
+    with PUBLISH_STATE_LOCK:
+        ev = classify_v2_evidence(base, cfg)
+        t = cfg.transaction_dir
+        if ev.probes:
+            require(not terminal_only and not ev.folders and not ev.staging and not ev.cleanup, "probe_pending")
+            if ev.mode == "v2_active":
+                store.verify_static(base, strict_accepted=True)
+            for p in ev.probes:
+                fs.durable_unlink(p)
+        if ev.mode == "v1":
+            return ev.mode
+        if ev.mode == "v2_initializing_orphan_seed":
+            require(not terminal_only, "bootstrap_pending")
+            for seed in (base / ".runtime").glob("bootstrap-seed-*.yaml"):
+                fs.durable_unlink(seed)
+            return evaluate_library_mode(base, cfg)
+        if ev.mode == "v2_initializing":
+            require(not terminal_only, "bootstrap_pending")
+            return _recover_bootstrap(base, t)
+        if ev.staging:
+            require(not terminal_only, "staging_pending")
+            _recover_stage(base, cfg, ev.staging)
+        if ev.cleanup and ev.cleanup["phase"] == "quarantine_cleanup":
+            _finish_quarantine(base, t, ev.cleanup)
+        folders = entries_except_binding(t)
+        require(len(folders) <= 1, "multiple_transactions")
+        for folder in folders:
+            m = load_v2_manifest(folder)
+            require(m.kind != "bootstrap", "bootstrap_missing_intent")
+            if m.state not in TERMINAL:
+                require(not terminal_only, "active_transaction")
+                m = _rollback(base, cfg, folder, m)
+            elif m.state == "COMMITTED":
+                _forward_commit(base, m)
+            elif manifest_is_extended(m):
+                _prove_active(base, m)
+            else:
+                _verify_legacy_rollback_eligibility(base, m)
+            _settle(base, t, folder, m)
+        store.verify_static(base, strict_accepted=True)
+        if not terminal_only:
+            cleanup_intake(cfg)
+        return "v2_active"

@@ -44,10 +44,12 @@ from api.runtime_guard import (
     load_compile_runtime_config,
 )
 from api.publish_binding import (
-    EXTERNAL, evaluate_library_mode, has_blocking_transactions, local_binding,
+    EXTERNAL, evaluate_library_mode, local_binding,
     require,
 )
-from api.publish_store import project_conflicts, verify_legacy_view_matches_published
+from api.publish_binding import held_library_lock_scope, validate_v2_transaction_dir, PublishError
+from api.publish_reader import PublishedSnapshotReader, active_snapshot, bind_snapshot, bound_stream
+from api import publish_engine
 from api.publish_transactions import recover_library
 import scripts.search as _search_module
 from scripts.logger import bind_log_directory
@@ -199,6 +201,8 @@ COMPILE_SCHEDULE_LOCK = threading.Lock()
 # ─── Helpers ──────────────────────────────────────────────────────────────────
 
 def _load_index() -> dict:
+    if active_snapshot():
+        return active_snapshot().index
     if INDEX_FILE.exists():
         with open(INDEX_FILE, "r", encoding="utf-8") as f:
             return yaml.safe_load(f) or {"documents": []}
@@ -236,6 +240,8 @@ def _load_document_catalog() -> list[dict]:
     (CAP-PROGRESS)。搜索与 /qa 继续用 _load_index()(只读 compiled),不污染候选。
     compiled index 条目被 raw meta 的权威字段(title/status/file_hash/...)覆盖。
     """
+    if active_snapshot():
+        return active_snapshot().catalog()
     compiled = _load_index().get("documents", [])
     by_id = {doc["id"]: dict(doc) for doc in compiled if doc.get("id")}
     # E004-FIX-02:error_message 是后端诊断字段,公共 catalog 一律不投影;
@@ -380,6 +386,11 @@ def _rollback_unaccepted_transaction(
         )
         return False
     return True
+
+
+def _locked_v1_worker(job_id, base, config, readiness):
+    with held_library_lock_scope(base, config.transaction_dir):
+        run_compile_task(job_id, base, config, readiness)
 
 
 def _schedule_compile(
@@ -527,7 +538,8 @@ def _schedule_compile(
                 )
             try:
                 background_tasks.add_task(
-                    run_compile_task, manifest.job_id, base, config, readiness
+                    _locked_v1_worker if runtime.txn_dir_lock else run_compile_task,
+                    manifest.job_id, base, config, readiness
                 )
             except Exception as exc:
                 logger.error(
@@ -761,7 +773,8 @@ def _accept_upload(
                 _r8_boundary_after_scheduled(manifest)
                 try:
                     background_tasks.add_task(
-                        run_compile_task, manifest.job_id, base, config, readiness
+                        _locked_v1_worker if runtime.txn_dir_lock else run_compile_task,
+                    manifest.job_id, base, config, readiness
                     )
                 except Exception as exc:
                     logger.error(
@@ -818,8 +831,11 @@ async def health(request: Request):
     路径或 PID(设计 §19)。liveness 永远 200,不受业务门禁影响。
     """
     # 文档数
+    snap = None
     try:
-        index = _load_index()
+        runtime = _endpoint_runtime(request)
+        snap = _request_snapshot(runtime)
+        index = snap.index if snap else _load_index()
         doc_count = len(index.get("documents", []))
     except Exception:
         doc_count = 0
@@ -834,7 +850,8 @@ async def health(request: Request):
     ontology_loaded = False
     try:
         from scripts.search import GLOBAL_ONTOLOGY_FILE
-        ontology_loaded = GLOBAL_ONTOLOGY_FILE.exists()
+        ontology_loaded = bool(snap) or (not getattr(getattr(runtime, "txn_dir_lock", None),
+            "library_id", None) and GLOBAL_ONTOLOGY_FILE.exists())
     except Exception:
         ontology_loaded = False
 
@@ -889,7 +906,9 @@ async def graph_data():
     edges = []
 
     kg_file = META_DIR / "relations" / "knowledge_graph.yaml"
-    if kg_file.exists():
+    if active_snapshot():
+        edges = active_snapshot().kg["edges"]
+    elif kg_file.exists():
         try:
             with open(kg_file, "r", encoding="utf-8") as f:
                 kg = yaml.safe_load(f) or {}
@@ -921,6 +940,8 @@ async def graph_data():
 async def ontology_data():
     """Return the global ontology tree (供前端本体视图;Big-Loop #1 新增)。"""
     ont_file = META_DIR / "ontology" / "global_ontology.yaml"
+    if active_snapshot():
+        return active_snapshot().ontology
     if not ont_file.exists():
         return {"ontology_tree": [], "total_nodes": 0, "last_updated": None}
     with open(ont_file, "r", encoding="utf-8") as f:
@@ -939,7 +960,9 @@ async def entity_graph(term: str = "", depth: int = 1):
     """
     ent_file = META_DIR / "ontology" / "entity_relations.yaml"
     edges = []
-    if ent_file.exists():
+    if active_snapshot():
+        edges = active_snapshot().entity["edges"]
+    elif ent_file.exists():
         try:
             with open(ent_file, "r", encoding="utf-8") as f:
                 data = yaml.safe_load(f) or {}
@@ -1035,6 +1058,9 @@ async def delete_doc(request: Request, doc_id: str):
     返回 409(knowledge_base_busy / compile_in_progress),不阻塞等待。
     E005 Task 9:任一活动 Manifest 期间删除一律 409。
     """
+    if active_snapshot():
+        return await asyncio.to_thread(publish_engine.submit, _endpoint_runtime(request),
+            active_snapshot().base, COMPILE_SCHEDULE_LOCK, "delete", doc=doc_id)
     summary = _remove_doc_exclusively(doc_id, _endpoint_runtime(request))
     if not summary.get("removed"):
         raise HTTPException(status_code=404, detail=f"Document '{doc_id}' not found")
@@ -1052,6 +1078,9 @@ async def recompile_doc_endpoint(
     compile_transaction_unavailable,meta 缺失 → 404。响应形状保持不变,
     绝不返回 job_id。
     """
+    if active_snapshot():
+        return await asyncio.to_thread(publish_engine.submit, _endpoint_runtime(request),
+            active_snapshot().base, COMPILE_SCHEDULE_LOCK, "recompile", doc=doc_id, tasks=background_tasks)
     _schedule_compile(background_tasks, doc_id, _endpoint_runtime(request))
     return {"status": "recompiling", "doc_id": doc_id}
 
@@ -1061,6 +1090,10 @@ async def upload_document(
     request: Request, background_tasks: BackgroundTasks, file: UploadFile = File(...)
 ):
     """Frontend-compatible upload endpoint. 返回权威 doc_id + skipped 字段。"""
+    if active_snapshot():
+        return await asyncio.to_thread(publish_engine.submit, _endpoint_runtime(request),
+            active_snapshot().base, COMPILE_SCHEDULE_LOCK, "upload", file=file,
+            name=_safe_upload_name(file.filename), tasks=background_tasks)
     return _accept_upload(background_tasks, file, _endpoint_runtime(request))
 
 # ─── POST /api/v1/ingest ─────────────────────────────────────────────────────
@@ -1069,6 +1102,10 @@ async def ingest_document(
     request: Request, background_tasks: BackgroundTasks, file: UploadFile = File(...)
 ):
     """Alias of /upload — 同一权威契约(权威 doc_id + skipped + 按 doc_id 编译)。"""
+    if active_snapshot():
+        return await asyncio.to_thread(publish_engine.submit, _endpoint_runtime(request),
+            active_snapshot().base, COMPILE_SCHEDULE_LOCK, "upload", file=file,
+            name=_safe_upload_name(file.filename), tasks=background_tasks)
     return _accept_upload(background_tasks, file, _endpoint_runtime(request))
 
 # ─── POST /api/v1/search (sync JSON) ─────────────────────────────────────────
@@ -1087,57 +1124,63 @@ def _recovery_error(runtime):
     raise HTTPException(503, detail={"code": "recovery_required"})
 
 
-def _publish_guard(runtime, *, view=False, consistency=False):
+def _request_snapshot(runtime):
     if runtime is None:
-        return "v1"
+        return None
+    lock = runtime.txn_dir_lock
     base = _runtime_base_dir(runtime)
     try:
-        lock = runtime.txn_dir_lock
         if lock:
             require(lock.transaction_dir == realpath_norm(runtime.config.transaction_dir))
-        mode = evaluate_library_mode(base, runtime.config)
-        if lock:
-            require(mode == lock.library_mode, "library_mode_changed")
-        if mode == "v1":
-            return mode
-        require(mode == "v2_active", "bootstrap_pending")
-        if lock:
-            require(local_binding(base)["library_id"] == lock.library_id, "library_changed")
-        check = has_blocking_transactions(base, runtime.config)
-        require(check.status != "recovery_required")
-        result = verify_legacy_view_matches_published(base) if view else mode
-        require(result != "publish_corrupt")
+        if not lock or lock.library_mode != "v2_active":
+            mode = evaluate_library_mode(base, runtime.config)
+            require(not lock or lock.library_mode == mode, "library_mode_changed")
+            if mode == "v1":
+                return None
+        snap = PublishedSnapshotReader(base, runtime.config).load()
+        require(not lock or lock.library_id == snap.row["library_id"], "library_changed")
+        return snap
     except Exception:
         _recovery_error(runtime)
-    if consistency and check.status == "active_transaction":
-        raise HTTPException(409, detail={"code": "compile_in_progress"})
-    if consistency and result == "diverged":
-        raise HTTPException(409, detail={"code": "legacy_view_diverged_from_published"})
-    return result
 
 
-def _project_effective(request, effective, view):
-    if view == "v1":
-        return effective
+async def get_job(request: Request, job_id: str):
+    if not active_snapshot():
+        raise HTTPException(404)
+    runtime = _endpoint_runtime(request)
     try:
-        return project_conflicts(_audit_base(request), effective)
+        return publish_engine.job_status(active_snapshot().base, runtime.config, job_id)
+    except HTTPException:
+        raise
     except Exception:
-        _recovery_error(_endpoint_runtime(request))
+        _recovery_error(runtime)
 
 
-def _live_conflicts(request: Request, view="v1"):
+def _live_conflicts(request: Request):
     with audit_context(base=_audit_base(request)):
-        effective = extract_effective_contradictions(load_contradictions())
-    return _project_effective(request, effective, view)
+        return extract_effective_contradictions(load_contradictions())
+
+
+def _context_for_stream(query, docs, index, projected, history=None):
+    if not active_snapshot():
+        return docs, projected, {}
+    built = _search_module._build_layer3_context_detailed(query, docs, index, history)
+    used = built[2] if built else []
+    ids = {d["id"] for d in used}
+    conflicts = [r for r in projected if {r["doc_a"], r["doc_b"]} <= ids]
+    return used, conflicts, {"prepared_context": built}
 
 
 async def search_endpoint(request: SearchQuery, http_request: Request):
-    if _publish_guard(_endpoint_runtime(http_request), view=True) == "diverged":
-        raise HTTPException(409, detail={"code": "legacy_view_diverged_from_published"})
     try:
         client = get_llm_client()
         base = _audit_base(http_request)
         with audit_context(base=base), bind_log_directory(base / "wiki"):
+            if active_snapshot():
+                used = []
+                answer = search(request.query, client, verbose=False, used_docs_out=used)
+                return {"answer": answer, "sources": [
+                    {"doc_id": d["id"], "title": d.get("title", d["id"])} for d in used]}
             answer = search(request.query, client, verbose=False)
         # Extract source doc_ids from answer text
         import re
@@ -1146,6 +1189,8 @@ async def search_endpoint(request: SearchQuery, http_request: Request):
         id_to_title = {d["id"]: d.get("title", d["id"]) for d in index.get("documents", [])}
         sources = [{"doc_id": sid, "title": id_to_title.get(sid)} for sid in source_ids]
         return {"answer": answer, "sources": sources}
+    except PublishError:
+        _recovery_error(_endpoint_runtime(http_request))
     except Exception as e:
         return {"answer": _search_error_message(e, "搜索服务暂时不可用"), "sources": []}
 
@@ -1153,8 +1198,8 @@ async def search_endpoint(request: SearchQuery, http_request: Request):
 
 async def search_stream(q: str, http_request: Request):
     """SSE streaming search endpoint used by the Search page."""
-    view = _publish_guard(_endpoint_runtime(http_request), view=True)
-    projected = _live_conflicts(http_request, view) if view != "v1" else None
+    snap = active_snapshot()
+    projected = _live_conflicts(http_request) if snap else None
 
     async def generate():
         try:
@@ -1176,11 +1221,14 @@ async def search_stream(q: str, http_request: Request):
             # Layer 2
             try:
                 top_docs = layer2_score(q, candidates, client, os.environ.get("SEARCH_MODEL", "gpt-4o"), top_k=5)
+            except PublishError:
+                raise
             except Exception as exc:
                 if is_quota_error(exc):
                     raise
                 top_docs = candidates[:3]
 
+            top_docs, projected_hits, extra = _context_for_stream(q, top_docs, index, projected)
             # Emit sources as delta header
             id_to_title = {d["id"]: d.get("title", d["id"]) for d in candidates}
             source_ids = [d["id"] for d in top_docs]
@@ -1193,10 +1241,10 @@ async def search_stream(q: str, http_request: Request):
             yield {"data": json.dumps({"type": "thought", "step": 3, "message": "✍️ 生成精确回答并注入原文引用..."})}
             try:
                 # Big-Loop #3: 加载已知矛盾,Top 文档间有矛盾 → 回答附 ⚠️ 提示
-                contradictions = projected if projected is not None else _live_conflicts(http_request)
+                contradictions = projected_hits if projected is not None else _live_conflicts(http_request)
                 model = os.environ.get("SEARCH_MODEL", "gpt-4o")
                 for token in layer3_answer_stream(
-                    q, top_docs, client, model, index, contradictions=contradictions,
+                    q, top_docs, client, model, index, contradictions=contradictions, **extra,
                 ):
                     yield {"data": json.dumps({"delta": token})}
             except Exception as e:
@@ -1207,7 +1255,7 @@ async def search_stream(q: str, http_request: Request):
             yield {"data": json.dumps({"delta": _search_error_message(e, "检索失败")})}
             yield {"data": "[DONE]"}
 
-    return EventSourceResponse(generate())
+    return EventSourceResponse(bound_stream(generate(), snap))
 
 # ─── POST /api/v1/qa (SSE Q&A with thought trace) ────────────────────────────
 
@@ -1215,8 +1263,8 @@ async def qa_stream(request: QAQuery, http_request: Request):
     """SSE streaming Q&A used by the ChatPanel on /qa page.
     Emits: thought, source, entity, delta, done events.
     """
-    view = _publish_guard(_endpoint_runtime(http_request), view=True)
-    projected = _live_conflicts(http_request, view) if view != "v1" else None
+    snap = active_snapshot()
+    projected = _live_conflicts(http_request) if snap else None
 
     async def generate():
         try:
@@ -1253,11 +1301,15 @@ async def qa_stream(request: QAQuery, http_request: Request):
             yield {"data": json.dumps({"type": "thought", "step": 2, "message": f"🧠 LLM 精选候选文档 ({len(candidates)} → Top-5)..."})}
             try:
                 top_docs = layer2_score(request.query, candidates, client, model, top_k=5)
+            except PublishError:
+                raise
             except Exception as exc:
                 if is_quota_error(exc):
                     raise
                 top_docs = candidates[:3]
 
+            top_docs, projected_hits, extra = _context_for_stream(
+                request.query, top_docs, index, projected, request.history)
             # Step 3: Emit sources
             source_ids = [d["id"] for d in top_docs]
             id_to_title = {d["id"]: d.get("title", d["id"]) for d in top_docs}
@@ -1276,10 +1328,10 @@ async def qa_stream(request: QAQuery, http_request: Request):
             # Step 6: Stream answer (Big-Loop #5: 真流式透传 token,首 token 立即可见)
             try:
                 # Big-Loop #3: 加载已知矛盾,Top 文档间有矛盾 → 回答附 ⚠️ 提示
-                contradictions = projected if projected is not None else _live_conflicts(http_request)
+                contradictions = projected_hits if projected is not None else _live_conflicts(http_request)
                 for token in layer3_answer_stream(
                     request.query, top_docs, client, model, index,
-                    contradictions=contradictions, history=request.history,
+                    contradictions=contradictions, history=request.history, **extra,
                 ):
                     if token:
                         yield {"data": json.dumps({"type": "delta", "text": token})}
@@ -1292,12 +1344,12 @@ async def qa_stream(request: QAQuery, http_request: Request):
             yield {"data": json.dumps({"type": "delta", "text": _search_error_message(e, "服务异常")})}
             yield {"data": json.dumps({"type": "done"})}
 
-    return EventSourceResponse(generate())
+    return EventSourceResponse(bound_stream(generate(), snap))
 
 # ─── POST /api/v1/lint ────────────────────────────────────────────────────────
 
 async def lint_endpoint():
-    linter = Linter(BASE_DIR)
+    linter = Linter(active_snapshot().base if active_snapshot() else BASE_DIR)
     # 保留 GBK 控制台保护，客户端延迟到确认至少两篇文档后初始化。
     with redirect_stdout(io.StringIO()):
         report = linter.run_lint(missing=linter.detect_missing_concepts(),
@@ -1309,15 +1361,17 @@ async def lint_endpoint():
 # ─── GET/POST /api/v1/consistency (Big-Loop #3: 跨文档一致性稽核) ─────────────
 
 async def consistency_get(request: Request):
-    view = _publish_guard(_endpoint_runtime(request), view=True)
     with audit_context(base=_audit_base(request)):
         report = await asyncio.to_thread(load_contradictions)
-        effective = await asyncio.to_thread(extract_effective_contradictions, report)
-    effective = _project_effective(request, effective, view)
-    if view == "diverged":
-        report = dict(report, input_current=False)
+        snap = active_snapshot()
+        if snap:
+            from scripts.consistency import project_active_report
+            report = project_active_report(report, snap.base)
+        else:
+            effective = await asyncio.to_thread(extract_effective_contradictions, report)
+            report = dict(report, effective_contradictions=effective)
     checked = report.get("candidates_checked")
-    return {**report, "status": "success", "effective_contradictions": effective,
+    return {**report, "status": "success",
             "candidates_checked": checked if type(checked) is int and checked >= 0 else 0}
 
 
@@ -1357,10 +1411,11 @@ def _consistency_guard(runtime):
                 runtime.readiness.require_ready()
             except RuntimeError:
                 raise HTTPException(503, detail={"code": "recovery_required"}) from None
-            mode = _publish_guard(runtime, view=True, consistency=True)
-            if mode == "v1" and _list_active_manifests_guarded(runtime):
+            snap = _request_snapshot(runtime)
+            if snap and snap.busy or not snap and _list_active_manifests_guarded(runtime):
                 raise HTTPException(409, detail={"code": "compile_in_progress"})
-            yield
+            with bind_snapshot(snap):
+                yield
         finally:
             COMPILE_EXECUTION_LOCK.release()
     finally:
@@ -1409,15 +1464,14 @@ def _build_lifespan(base_dir: Path):
     async def _lifespan(app: FastAPI):
         config = load_compile_runtime_config(base_dir)
         t = config.transaction_dir
-        with library_locks(base_dir, t) as (instance, locks):
+        validate_v2_transaction_dir(base_dir, t)
+        with library_locks(base_dir, t) as (instance, locks), held_library_lock_scope(base_dir, t):
             txn, = locks
             try:
-                mode = evaluate_library_mode(base_dir, config)
+                mode = recover_library(base_dir, config)
                 if mode == "v2_active":
                     require(t.is_dir() and (t / EXTERNAL).is_file(), "missing_transaction_root")
                     probe_durable_directory(t)
-                if mode != "v1":
-                    mode = recover_library(base_dir, config)
                 if mode == "v1":
                     require(evaluate_library_mode(base_dir, config) == "v1")
                     probe_durable_directory(t)
@@ -1507,15 +1561,17 @@ def create_app(
                                            or re.fullmatch(r"/api/v1/docs/[^/]+/recompile", path))
             or request.method == "DELETE" and re.fullmatch(r"/api/v1/docs/[^/]+", path)
         )
-        if legacy_write:
-            try:
-                library_mode = _publish_guard(runtime)
-            except HTTPException:
-                return JSONResponse(status_code=503, content=RECOVERY_REQUIRED_BODY)
-            if library_mode == "v2_active":
-                return JSONResponse(status_code=409,
-                                    content={"detail": {"code": "v2_write_pipeline_pending"}})
-        return await call_next(request)
+        try:
+            snap = _request_snapshot(runtime)
+        except HTTPException:
+            return JSONResponse(status_code=503, content=RECOVERY_REQUIRED_BODY)
+        if legacy_write and snap and snap.busy:
+            return JSONResponse(status_code=409, content={"detail": {"code": "knowledge_base_busy"}})
+        with bind_snapshot(snap):
+            if runtime.txn_dir_lock and not snap:
+                with held_library_lock_scope(_runtime_base_dir(runtime), runtime.config.transaction_dir):
+                    return await call_next(request)
+            return await call_next(request)
 
     # CORS 在门禁之后注册,成为最外层中间件,门禁 503 响应同样携带 CORS 头。
     app.add_middleware(
@@ -1539,6 +1595,7 @@ def create_app(
     app.get("/api/v1/ontology")(ontology_data)
     app.get("/api/v1/entity-graph")(entity_graph)
     app.get("/api/v1/docs")(list_docs)
+    app.get("/api/v1/jobs/{job_id}")(get_job)
     app.get("/api/v1/docs/{doc_id}")(get_doc)
     app.delete("/api/v1/docs/{doc_id}")(delete_doc)
     app.post("/api/v1/docs/{doc_id}/recompile")(recompile_doc_endpoint)

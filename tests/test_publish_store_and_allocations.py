@@ -256,3 +256,31 @@ def test_p6_indexless_view_matches_until_index_changes(tmp_path, statuses):
     assert verify(tmp_path) == "diverged"
     put(index, {"documents": [{"id": "a", "abstract_short": "new entry"}]})
     assert verify(tmp_path) == "diverged"
+
+
+def test_reservation_tail_must_belong_to_the_exact_job():
+    s = store()
+    rows = [dict(job_id=j, kind="recompile", doc_id="a", reserved_doc_version_id="V1",
+                 reserved_generation_id=f"G{i}", reserved_compile_id=f"C{i}")
+            for i, j in enumerate(("J1", "J2"), 2)]
+    data = b""
+    for row in rows:
+        data += s.reservation_line(row)
+        row["reservation_watermark"] = s.watermark(data)
+    s.prove_reservations(data, rows, {"a": {"compile_id": "C1", "doc_version_id": "V1"}})
+    rows[0]["reservation_watermark"] = s.watermark(data)
+    with pytest.raises(PublishError):
+        s.prove_reservations(data, rows, {})
+
+
+def test_extended_manifest_is_all_or_nothing(tmp_path):
+    from api import publish_transactions as tx
+    from test_publish_transactions_v2 import regular
+    folder, m, _ = regular(tmp_path)
+    old = tx.serialize_v2_manifest(m)
+    assert len(old) == 26 and len(tx.asdict(m)) == 36
+    assert tx.load_v2_manifest(folder) == m
+    for row in (dict(old, base_generation_id=None), dict(tx.asdict(m), base_generation_id="G1")):
+        put(folder / "manifest.yaml", row)
+        with pytest.raises(PublishError):
+            tx.load_v2_manifest(folder)

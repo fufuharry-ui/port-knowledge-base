@@ -4,6 +4,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from hashlib import sha256
 import json
+import math
+import re
+from api.compile_transactions import PUBLIC_DOC_ERROR_CODES
 from pathlib import Path, PureWindowsPath, PurePosixPath
 import shutil
 
@@ -383,11 +386,116 @@ ROW_KEYS = {"schema_version", "library_id", "job_id", "kind", "state", "generati
             "generation_sha256", "seed_sha256", "allocated_ids", "ledger_watermark"}
 
 
+ROW_KEYS_V2_LEGACY = frozenset(ROW_KEYS)
+ROW_KEYS_V2_EXT = ROW_KEYS_V2_LEGACY | {
+    "doc_id", "base_generation_id", "base_generation_sha256", "reserved_generation_id",
+    "reserved_doc_version_id", "reserved_compile_id", "reservation_watermark", "error_code"}
+PUBLIC_CODES = PUBLIC_DOC_ERROR_CODES | {"legacy_rollback"}
+RESERVATIONS = "id_reservations.jsonl"
+
+
+def number(value, prefix):
+    require(isinstance(value, str) and re.fullmatch(prefix + r"[1-9][0-9]*", value),
+            "invalid_version")
+    return int(value[1:])
+
+
+def reservation_line(row):
+    item = {k: row[k] for k in ("job_id", "kind", "doc_id")}
+    for key in ("generation_id", "doc_version_id", "compile_id"):
+        item[key] = row["reserved_" + key]
+    return (json.dumps(item, separators=(",", ":")) + "\n").encode()
+
+
+def checked_prefix(data, wm):
+    require(isinstance(wm, dict) and all(type(wm.get(k)) is int and wm[k] >= 0
+                                        for k in ("bytes_len", "line_count")), "invalid_watermark")
+    prefix = data[:wm["bytes_len"]]
+    require(watermark(prefix) == wm and (not prefix or prefix.endswith(b"\n")), "invalid_prefix")
+    return prefix
+
+
+def reservation_previous(data, row):
+    prefix = checked_prefix(data, row["reservation_watermark"])
+    line = reservation_line(row)
+    require(prefix.endswith(line), "reservation_tail")
+    prev = prefix[:-len(line)]
+    require((not prev or prev.endswith(b"\n")) and
+            prev.count(b"\n") + 1 == row["reservation_watermark"]["line_count"], "reservation_tail")
+    return prev
+
+
+def reservation_bytes(root):
+    path = safe_path(root, RESERVATIONS)
+    return path.read_bytes() if present(path) else b""
+
+
+def prove_reservations(data, rows, original):
+    jobs, generations = set(), {1}
+    versions = {(doc, meta["doc_version_id"], meta["compile_id"])
+                for doc, meta in original.items() if "compile_id" in meta}
+    ordered = sorted(rows, key=lambda r: r["reservation_watermark"]["bytes_len"])
+    # Check the claimed final line independently of receipt iteration order.
+    if data:
+        for row in ordered:
+            if row["reserved_generation_id"] is not None:
+                reservation_previous(data, row)
+    end = 0
+    for r in ordered:
+        wm = r["reservation_watermark"]
+        if not data:
+            require(wm == watermark(b"") and r["reserved_generation_id"] is None,
+                    "reservation_ledger_missing")
+        if r["reserved_generation_id"] is None:
+            require(r["state"] == "ROLLED_BACK" and r["reserved_doc_version_id"] is None
+                    and r["reserved_compile_id"] is None, "missing_reservation")
+            checked_prefix(data, wm)
+            continue
+        require(len(reservation_previous(data, r)) == end and r["job_id"] not in jobs,
+                "reservation_chain")
+        jobs.add(r["job_id"])
+        end = wm["bytes_len"]
+        gen = number(r["reserved_generation_id"], "G")
+        require(gen > max(generations), "generation_reused")
+        generations.add(gen)
+        if r["kind"] != "delete":
+            key = (r["doc_id"], r["reserved_doc_version_id"], r["reserved_compile_id"])
+            require(key not in versions, "compile_reused")
+            versions.add(key)
+    require(end == len(data) and all(r["job_id"] not in jobs for r in rows
+                                    if r["reserved_generation_id"] is None), "reservation_tail")
+
+
+def _verify_registry(root, ledger):
+    ids = read(root / "id_registry.yaml")
+    require(set(ids) == {"ids"} and ledger_bytes(ids["ids"]) == ledger, "registry_damage")
+    return ids["ids"]
+
+
 def check_row(row, library, ledger):
-    require(isinstance(row, dict) and set(row) == ROW_KEYS and
+    require(isinstance(row, dict) and set(row) in (ROW_KEYS_V2_LEGACY, ROW_KEYS_V2_EXT) and
             type(row["schema_version"]) is int and row["schema_version"] == 2
             and row["library_id"] == library and token(row["job_id"])
             and row["kind"] in KINDS, "invalid_receipt")
+    if set(row) == ROW_KEYS_V2_EXT:
+        require(row["kind"] in {"upload", "recompile", "delete"} and token(row["doc_id"])
+                and number(row["base_generation_id"], "G") and digest_ok(row["base_generation_sha256"]))
+        if row["reserved_generation_id"] is not None:
+            require(number(row["reserved_generation_id"], "G") > number(row["base_generation_id"], "G"))
+            if row["kind"] == "delete":
+                require(row["reserved_compile_id"] is row["reserved_doc_version_id"] is None)
+            else:
+                number(row["reserved_doc_version_id"], "V")
+                number(row["reserved_compile_id"], "C")
+        require(row["allocated_ids"] == ([row["doc_id"]] if row["kind"] == "upload" and
+                (row["reserved_generation_id"] or row["allocated_ids"]) else []), "allocation_kind")
+        if row["state"] == "COMMITTED":
+            require(row["error_code"] is None and row["generation_id"] == row["reserved_generation_id"])
+        else:
+            require(row["error_code"] in PUBLIC_CODES, "private_error")
+    else:
+        require(row["kind"] == "bootstrap" and row["generation_id"] == "G1"
+                or row["state"] == "ROLLED_BACK", "legacy_commit")
     if row["state"] == "COMMITTED":
         require(token(row["generation_id"]) and digest_ok(row["generation_sha256"])
                 and digest_ok(row["seed_sha256"]), "invalid_commit")
@@ -417,7 +525,7 @@ def verify_generation(root, row, registry):
     require(all(gen.get(k) == row[k] for k in
                 ("schema_version", "library_id", "job_id", "generation_id", "seed_sha256")))
     marker = read(folder / ".owner.yaml")
-    require(marker.get("library_id") == library and marker.get("job_id") == row["job_id"]
+    require(set(marker) == {"library_id", "job_id", "claim_slot"} and marker.get("library_id") == library and marker.get("job_id") == row["job_id"]
             and token(marker.get("claim_slot")), "owner_mismatch")
     docs = gen["documents"]
     require(isinstance(docs, dict) and docs.keys() <= set(registry), "unknown_id")
@@ -426,6 +534,13 @@ def verify_generation(root, row, registry):
         version = meta["doc_version_id"]
         require(token(doc) and token(version) and meta["status"] in
                 ("compiled", "legacy_raw", "legacy_error", "deleted"))
+        keys = {"doc_version_id", "original_present", "status"}
+        if meta["status"] == "compiled":
+            keys.add("compile_id")
+            number(meta["compile_id"], "C")
+        require(set(meta) == keys and type(meta["original_present"]) is bool and version == "V1"
+                and (gen_id != "G1" or meta["status"] != "deleted" and meta.get("compile_id", "C1") == "C1"),
+                "document_schema")
         expected.add(f"versions/{doc}/{version}")
         if meta["status"] == "compiled":
             require(token(meta.get("compile_id")))
@@ -436,9 +551,107 @@ def verify_generation(root, row, registry):
         _check_files(obj, hashes)
         require(read(obj / ".owner.yaml").get("library_id") == library, "owner_mismatch")
     _check_files(folder, gen["files"], ("generation.yaml", ".owner.yaml"))
-    require({"legacy_view_identity.yaml", "index.yaml", "global_ontology.yaml",
-             "knowledge_graph.yaml", "entity_relations.yaml"} <= gen["files"].keys())
+    files = {"index.yaml", "global_ontology.yaml", "knowledge_graph.yaml", "entity_relations.yaml"}
+    keys = {"schema_version", "library_id", "job_id", "generation_id", "seed_sha256",
+            "documents", "objects", "files"}
+    if gen_id == "G1":
+        files.add("legacy_view_identity.yaml")
+    else:
+        for key in ("base_generation_id", "base_generation_sha256"):
+            keys.add(key)
+            require(gen[key] == row[key], "wrong_base")
+    require(set(gen) == keys and set(gen["files"]) == files, "generation_schema")
+    active = {k: v["compile_id"] for k, v in docs.items() if v["status"] == "compiled"}
+    require(_by_id(read(folder / "index.yaml")["documents"]).keys() == active.keys(), "index_set")
+    for target, hashes in gen["objects"].items():
+        require(".owner.yaml" in hashes, "missing_owner")
+        kind, name, *_ = target.split("/")
+        if kind == "versions":
+            require("meta.yaml" in hashes and ("original" in hashes) == docs[name]["original_present"]
+                    and ("raw.txt" in hashes or docs[name]["status"] in ("legacy_error", "deleted"))
+                    and set(hashes) <= {".owner.yaml", "meta.yaml", "original", "raw.txt"}, "version_schema")
+        else:
+            require(set(hashes) - {"relations.yaml"} == {".owner.yaml", "summary.yaml", "ontology.yaml"},
+                    "derived_schema")
+    if gen_id != "G1":
+        for entity, name in enumerate(("knowledge_graph.yaml", "entity_relations.yaml")):
+            edges = read(folder / name)["edges"]
+            require(normalize_edges(edges, docs, entity) == edges, "invalid_contribution")
     return expected | {f"generations/{gen_id}"}
+
+
+def normalize_edges(edges, docs, entity, *, legacy=False, fresh=False):
+    active = {k: v["compile_id"] for k, v in docs.items() if v["status"] == "compiled"}
+    require(isinstance(edges, list))
+    result = []
+    for edge in edges:
+        require(isinstance(edge, dict) and all(isinstance(edge.get(k), str) and edge[k].strip()
+                                              for k in ("source", "target")), "invalid_edge")
+        keys = {"doc_compile_id": "doc_id"} if entity else {
+            "source_compile_id": "source", "target_compile_id": "target"}
+        if legacy and any(edge.get(k) not in active for k in keys.values()):
+            continue
+        require(all(edge.get(k) in active for k in keys.values()), "invalid_endpoint")
+        confidence = edge.get("confidence", 1.0 if legacy else None)
+        require(type(confidence) in (int, float) and 0 <= confidence <= 1 and math.isfinite(confidence)
+                and all(isinstance(edge[k], str) for k in ("evidence", "created_at", "type") if k in edge),
+                "invalid_edge")
+        bound = {k: active[edge[v]] for k, v in keys.items()}
+        require(legacy or fresh or all(edge.get(k) == v for k, v in bound.items()), "stale_edge")
+        result.append(dict(edge, confidence=confidence, **bound))
+    return result
+
+
+def generation(root, row):
+    return read(safe_path(root, "generations/" + row["generation_id"] + "/generation.yaml"))
+
+
+def verify_delta(root, previous, row):
+    require(row["base_generation_id"] == previous["generation_id"]
+            and row["base_generation_sha256"] == previous["generation_sha256"]
+            and row["seed_sha256"] == previous["seed_sha256"], "wrong_base")
+    before = generation(root, previous)
+    after = generation(root, row)
+    old, new = before["documents"].copy(), after["documents"].copy()
+    doc = row["doc_id"]
+    left, right = old.pop(doc, None), new.pop(doc, None)
+    require(old == new and right and (not left or left["status"] != "deleted"), "other_document_changed")
+    if row["kind"] == "delete":
+        require(left and right == dict({k:v for k,v in left.items() if k != "compile_id"},
+                                       status="deleted"), "delete_delta")
+    else:
+        if row["kind"] == "upload":
+            require(left is None and row["allocated_ids"] == [doc], "upload_delta")
+            left = dict(doc_version_id="V1", original_present=True)
+        require(left and right == dict(left, status="compiled", compile_id=row["reserved_compile_id"])
+                and right["doc_version_id"] == row["reserved_doc_version_id"]
+                and left.get("compile_id") != right["compile_id"], "compile_delta")
+    base_path = root / "generations" / previous["generation_id"]
+    next_path = root / "generations" / row["generation_id"]
+    old_index = _by_id(read(base_path / "index.yaml")["documents"])
+    new_index = _by_id(read(next_path / "index.yaml")["documents"])
+    for key in old.keys() & old_index.keys():
+        require(dict(old_index[key], **old[key]) == new_index[key], "unrelated_index_change")
+    for key, item in new_index.items():
+        require(all(item.get(k) == v for k,v in after["documents"][key].items()), "index_identity")
+    for entity, name in enumerate(("knowledge_graph.yaml", "entity_relations.yaml")):
+        source = normalize_edges(read(base_path / name)["edges"], before["documents"], entity,
+                                 legacy=previous["generation_id"] == "G1")
+        edges = read(next_path / name)["edges"]
+        if entity:
+            retained = [e for e in source if e["doc_id"] != doc]
+            unchanged = [e for e in edges if e["doc_id"] != doc]
+        else:
+            retained = [e for e in source if doc not in (e["source"], e["target"])]
+            unchanged = [e for e in edges if e["source"] != doc]
+        require(retained == unchanged, "edge_inheritance")
+    tree = rebuild_active_ontology(root, row["seed_sha256"], after["documents"],
+                                   read(base_path / "global_ontology.yaml"))
+    require(read(next_path / "global_ontology.yaml") == tree, "ontology_mismatch")
+    for obj in before["objects"].keys() & after["objects"].keys():
+        require(before["objects"][obj] == after["objects"][obj], "object_changed")
+    for obj in after["objects"].keys() - before["objects"].keys():
+        require(read(safe_path(root, obj + "/.owner.yaml"))["job_id"] == row["job_id"], "wrong_owner")
 
 
 def history_rows(root):
@@ -448,19 +661,26 @@ def history_rows(root):
     return rows
 
 
-def _verify_static(base, pending=None, allowed_tmp=()):
+def _verify_static(base, pending=None, allowed_tmp=(), *, ahead=None, registry_behind=None,
+                   active_job=None, strict_accepted=False):
     root = base / PUB
     require(present(root) and not redirected(base / "meta"))
     library = local_binding(base)["library_id"]
     ledger = safe_path(root, "id_allocations.jsonl").read_bytes()
-    registry = read(root / "id_registry.yaml")
-    require(set(registry) == {"ids"}, "invalid_registry")
-    ids = registry["ids"]
-    ledger_bytes(ids)
+    if registry_behind is None:
+        ids = _verify_registry(root, ledger)
+    else:
+        ids = _verify_registry(root, registry_behind) + pending["allocated_ids"]
+        require(ledger_bytes(ids) == ledger, "registry_damage")
     history = history_rows(root)
     current = read(root / "current.yaml")
     check_row(current, library, ledger)
-    require(history[-1] == current, "current_history_mismatch")
+    if ahead is not None:
+        require(current in (history[-1], ahead) and ahead not in history, "current_history_mismatch")
+        history.append(ahead)
+    else:
+        require(history[-1] == current, "current_history_mismatch")
+    accepted = {}
     permanent = {}
     receipts = base / RECEIPTS
     for directory in entries(receipts):
@@ -477,7 +697,9 @@ def _verify_static(base, pending=None, allowed_tmp=()):
                 check_row(data, library, ledger)
                 permanent[p.stem] = data
             else:
-                require(data.get("state") == "ACCEPTED" and data.get("kind") in KINDS
+                accepted[p.stem] = data.get("kind")
+                require(set(data) == {"job_id", "kind", "state", "library_id", "schema_version"}
+                        and data.get("state") == "ACCEPTED" and data.get("kind") in KINDS
                         and type(data.get("schema_version")) is int and data["schema_version"] == 2,
                         "invalid_acceptance")
     # Only a validated, still-present terminal manifest may bridge the B7 -> B9 gap.
@@ -492,6 +714,8 @@ def _verify_static(base, pending=None, allowed_tmp=()):
                 and row["generation_id"] not in generations and size >= last
                 and (row["kind"] == "bootstrap") == (i == 0), "invalid_history")
         verify_generation(root, row, ids)
+        if i:
+            verify_delta(root, history[i-1], row)
         generations.add(row["generation_id"])
         commits[row["job_id"]] = row
         last = size
@@ -500,12 +724,24 @@ def _verify_static(base, pending=None, allowed_tmp=()):
     rows = list(permanent.values())
     prove_allocations(ledger, rows + history, ids)
     require(sum(len(r["allocated_ids"]) for r in rows) == len(ids), "duplicate_allocation")
+    extended = [r for r in rows if set(r) == ROW_KEYS_V2_EXT]
+    for r in extended:
+        require(any(h["generation_id"] == r["base_generation_id"] and
+                    h["generation_sha256"] == r["base_generation_sha256"] for h in history), "wrong_base")
+        if r["allocated_ids"]:
+            require(checked_prefix(ledger, r["ledger_watermark"]).endswith(ledger_bytes(r["allocated_ids"])),
+                    "allocation_suffix")
+    prove_reservations(reservation_bytes(root), extended, generation(root, history[0])["documents"])
+    if strict_accepted:
+        for job, kind in accepted.items():
+            require((job in permanent and permanent[job]["kind"] == kind)
+                    or active_job == (job, kind), "orphan_acceptance")
     return current
 
 
-def verify_static(base, *, pending=None, allowed_tmp=()):
+def verify_static(base, *, pending=None, allowed_tmp=(), **kwargs):
     try:
-        return _verify_static(base, pending, allowed_tmp)
+        return _verify_static(base, pending, allowed_tmp, **kwargs)
     except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError):
         raise PublishError("publish_corrupt") from None
 
@@ -549,3 +785,53 @@ def project_conflicts(base, effective):
                 and all(published["documents"][d] == live["documents"][d] for d in (a, b))):
             result.append(row)
     return result
+
+
+def rebuild_active_ontology(root, seed_hash, docs, previous):
+    """Only seed and active immutable extracts own definitions. Prior paths supply structure."""
+    seed = read(safe_path(root, f"seeds/{seed_hash}.yaml"))
+    parents = {}
+    stack = list(previous["ontology_tree"])
+    while stack:
+        node = stack.pop()
+        parents[node["term"]] = node["parent"]
+        stack.extend(node["children"])
+    terms, required, provenance = {}, {}, {}
+    sources = [("seed", seed["ontology_tree"])]
+    for doc, d in docs.items():
+        if d["status"] == "compiled":
+            rel = f"derived/{doc}/{d['doc_version_id']}/{d['compile_id']}/ontology.yaml"
+            extract = read(safe_path(root, rel))
+            require(extract["doc_id"] == doc and isinstance(extract["ontology_nodes"], list))
+            sources.append(("derived", extract["ontology_nodes"]))
+    seen = set()
+    for source_kind, rows in sources:
+        stack = [(row, None) for row in rows]
+        while stack:
+            node, container = stack.pop()
+            require(isinstance(node, dict) and id(node) not in seen, "invalid_ontology")
+            seen.add(id(node))
+            term = node["term"]
+            parent = node.get("parent", container) or None
+            require(not container or container == parent, "conflicting_term")
+            value = dict(term=term, parent=parent, definition=node.get("definition", ""))
+            require(terms.setdefault(term, value) == value, "conflicting_term")
+            provenance.setdefault(term, set()).add(source_kind)
+            grand = node.get("grandparent")
+            if grand is not None:
+                require(parent and isinstance(grand, str) and grand.strip()
+                        and required.setdefault(parent, grand) == grand, "grandparent_conflict")
+            stack.extend((child, term) for child in node.get("children", []))
+    pending = [value["parent"] for value in terms.values()]
+    while pending:
+        name = pending.pop()
+        if not name or name in provenance:
+            continue
+        require(name in parents or name in required, "dangling_parent")
+        parent = parents.get(name, required.get(name))
+        provenance[name] = {"structure"}
+        terms[name] = dict(term=name, parent=parent, definition="")
+        pending.append(parent)
+    for term, grand in required.items():
+        require(terms[term]["parent"] == grand, "grandparent_conflict")
+    return ontology_tree({"ontology_tree": []}, [list(terms.values())])

@@ -3,6 +3,10 @@ from __future__ import annotations
 
 import os
 import secrets
+from contextlib import contextmanager
+from contextvars import ContextVar
+from functools import wraps
+import inspect
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
@@ -20,6 +24,92 @@ from api.runtime_guard import (
 EXTERNAL = "library-binding.yaml"
 INTENT = ".runtime/publish-bootstrap-intent.yaml"
 LOCAL = "meta/published/binding.yaml"
+STAGING_INTENT = ".runtime/v2-staging-intent.yaml"
+CLEANUP_INTENT = ".runtime/v2-cleanup-intent.yaml"
+_HELD = ContextVar("held_library_locks", default=())
+
+
+def validate_v2_transaction_dir(base, path):
+    from api.runtime_guard import txn_lock_path
+    actual = validate_transaction_dir(base, path)
+    lock = txn_lock_path(actual)
+    for name in (STAGING_INTENT, CLEANUP_INTENT):
+        for reserved in ((base / name).absolute(), realpath_norm(base / name)):
+            if any(overlaps(p, reserved) for p in (path.absolute(), actual, lock.parent)):
+                raise ValueError("unsafe COMPILE_TRANSACTION_DIR")
+    return actual
+
+
+@contextmanager
+def held_library_lock_scope(base, t, mode="v1"):
+    alive = [True]
+    key = _HELD.set((*_HELD.get(), (realpath_norm(base), realpath_norm(t), mode, alive)))
+    try:
+        yield
+    finally:
+        alive[0] = False
+        _HELD.reset(key)
+
+
+def _no_v2_markers(base, cfg):
+    from api.publish_store import PUB, RECEIPTS
+    validate_v2_transaction_dir(base, cfg.transaction_dir)
+    require(not any(present(base / name) for name in (
+        INTENT, LOCAL, STAGING_INTENT, CLEANUP_INTENT, PUB, RECEIPTS))
+        and not present(cfg.transaction_dir / EXTERNAL)
+        and not list((base / ".runtime").glob("bootstrap-seed-*")), "legacy_write_forbidden")
+
+
+def preflight_v1_write_readonly(base, cfg=None):
+    cfg = cfg or load_compile_runtime_config(base)
+    _no_v2_markers(base, cfg)
+    evidence = classify_v2_evidence(base, cfg)
+    require(evidence.mode == "v1" and not evidence.probes, "legacy_write_forbidden")
+    return cfg
+
+
+@contextmanager
+def legacy_write(base, *, binding=None):
+    base = Path(base).absolute()
+    cfg = load_compile_runtime_config(base)
+    t = cfg.transaction_dir
+    for owner, directory, mode, alive in reversed(_HELD.get()):
+        if alive[0] and (owner, directory) == (realpath_norm(base), realpath_norm(t)):
+            require(mode in {"v1", "sandbox"}, "legacy_write_forbidden")
+            _no_v2_markers(base, cfg)
+            yield
+            return
+
+    def check():
+        if binding and not _private(base, t):
+            _no_v2_markers(base, cfg)
+            doc, job = binding
+            require(token(job) and entries(t) == [t / job], "foreign_or_unproven_v1_residue")
+            m = v1.load_manifest(t / job)
+            require(m.job_id == job and m.doc_id == doc and m.state == v1.TransactionState.PREPARED
+                    and m.process is None, "foreign_or_unproven_v1_residue")
+        else:
+            preflight_v1_write_readonly(base, cfg)
+    check()
+    with library_locks(base, t):
+        check()
+        with held_library_lock_scope(base, t):
+            yield
+
+
+def guard_writer(fn):
+    signature = inspect.signature(fn)
+
+    @wraps(fn)
+    def guarded(*args, **kwargs):
+        bound = signature.bind(*args, **kwargs).arguments
+        base = bound.get("base_dir") or fn.__globals__["BASE_DIR"]
+        if bound.get("raw_dir") is not None:
+            base = Path(bound["raw_dir"]).parent
+        with legacy_write(base):
+            return fn(*args, **kwargs)
+    return guarded
+
 
 
 class PublishError(RuntimeError):
@@ -169,11 +259,11 @@ def _prove_external_v1(base, m):
         require(meta and meta.get("compile_job_id") == m.job_id, code)
 
 
-def _scan(base, t, intent):
+def _scan(base, t, intent, skip):
     """Even quarantined/staged manifests carry version evidence."""
     old, new = [], []
     for p in sorted(t.iterdir()) if t.is_dir() else []:
-        if p.name == EXTERNAL:
+        if p.name == EXTERNAL or p in skip:
             continue
         require(p.is_dir() and not redirected(p), "unknown_transaction_entry")
         isolated = p.name.startswith((".staging-", ".cleanup-"))
@@ -204,8 +294,8 @@ def _scan(base, t, intent):
     return old, new
 
 
-def _classify(base, t):
-    validate_transaction_dir(base, t)
+def _classify(base, t, skip):
+    validate_v2_transaction_dir(base, t)
     if t.exists() or redirected(t):
         require(t.is_dir(), "invalid_transaction_root")
     published = present(base / "meta/published")
@@ -214,7 +304,7 @@ def _classify(base, t):
     seeds = [p for p in (base / ".runtime").glob("bootstrap-seed-*")]
     external = external_binding(t) if present(t / EXTERNAL) else None
     local = local_binding(base) if present(base / LOCAL) else None
-    old, new = _scan(base, t, intent)
+    old, new = _scan(base, t, intent, skip)
     if not (published or receipts or intent or external or new):
         if seeds:
             require(not old and all(re.fullmatch(r"bootstrap-seed-[\w-]+\.yaml", p.name)
@@ -252,13 +342,80 @@ def _classify(base, t):
     return "v2_active"
 
 
-def evaluate_library_mode(base_dir, config):
+@dataclass(frozen=True)
+class ClassifiedV2Evidence:
+    mode: str
+    folders: tuple
+    probes: tuple
+    staging: dict | None
+    cleanup: dict | None
+
+
+def _evidence(base, cfg, concurrent):
+    t = cfg.transaction_dir
+    validate_v2_transaction_dir(base, t)
+    stage = read(base / STAGING_INTENT) if present(base / STAGING_INTENT) else None
+    clean = read(base / CLEANUP_INTENT) if present(base / CLEANUP_INTENT) else None
+    require(not (stage and clean), "mixed_intents")
+    skip, probes = set(), []
+    for p in sorted(t.iterdir()) if t.is_dir() else []:
+        if p.name.startswith(".durable-probe"):
+            payload = b"e005-durable-probe"
+            require(not redirected(p) and p.is_file() and (
+                p.name == ".durable-probe" and p.read_bytes() == payload or
+                re.fullmatch(r"\.durable-probe\.[\w-]+\.tmp", p.name)
+                and payload.startswith(p.read_bytes())), "invalid_probe")
+            skip.add(p)
+            probes.append(p)
+    if stage is not None or clean is not None:
+        intent = stage if stage is not None else clean
+        _header(intent)
+        job = intent.get("job_id")
+        require(token(job) and intent["library_id"] == local_binding(base)["library_id"]
+                and intent.get("transaction_dir") == canonical(t), "foreign_intent")
+        common = {"schema_version", "library_id", "job_id", "transaction_dir"}
+        if stage is not None:
+            require(set(stage) == common | {"manifest_sha256"} and digest_ok(stage["manifest_sha256"]))
+            path = t / (".staging-v2-" + job)
+            require(not (present(path) and present(t / job)), "duplicate_staging")
+            if present(path):
+                skip.add(path)
+                require(all(p.is_file() and not redirected(p) and (p.name == "manifest.yaml"
+                            or re.fullmatch(r"manifest\.yaml\.[\w-]+\.tmp", p.name))
+                            for p in entries(path)), "unknown_staging")
+        elif clean.get("phase") == "quarantine_cleanup":
+            name = clean.get("name")
+            require(set(clean) == common | {"phase", "name", "row"} and isinstance(name, str)
+                    and re.fullmatch(rf"\.cleanup-v2-{re.escape(clean['library_id'][:12])}-"
+                                     rf"{re.escape(job)}-[a-f0-9]+", name), "invalid_quarantine")
+            path = t / name
+            skip.add(path)
+            if not concurrent and present(path):
+                require(path.is_dir() and not present(t / job), "duplicate_quarantine")
+                if present(path / "manifest.yaml"):
+                    from api.publish_transactions import load_v2_manifest, _row
+                    require(_row(load_v2_manifest(path)) == clean["row"], "foreign_quarantine")
+        else:
+            require(clean.get("phase") == "object_cleanup" and set(clean) == common | {
+                    "phase", "targets"} and present(t / job), "invalid_cleanup")
+    mode = _classify(base, t, skip)
+    folders = tuple(p for p in sorted(t.iterdir()) if p.name != EXTERNAL and p not in skip) if t.is_dir() else ()
+    if stage is not None or clean is not None:
+        require(mode == "v2_active" and all(p.name == job for p in folders), "mixed_transactions")
+    return ClassifiedV2Evidence(mode, folders, tuple(probes), stage, clean)
+
+
+def classify_v2_evidence(base, cfg, *, allow_concurrent_quarantine_deletion=False):
     try:
-        return _classify(Path(base_dir), config.transaction_dir)
+        return _evidence(Path(base), cfg, allow_concurrent_quarantine_deletion)
     except PublishError:
         raise
     except (OSError, ValueError, TypeError, KeyError, v1.TransactionError):
         raise PublishError("manifest_integrity_error") from None
+
+
+def evaluate_library_mode(base_dir, config):
+    return classify_v2_evidence(base_dir, config).mode
 
 
 @dataclass(frozen=True)
@@ -280,6 +437,8 @@ def has_blocking_transactions(base, config, *, exclude_rebind_op_id=None):
 
     try:
         t = config.transaction_dir
+        require(not any(present(base / k) for k in (STAGING_INTENT, CLEANUP_INTENT))
+                and not list(t.glob(".durable-probe*")), "pending_recovery")
         if exclude_rebind_op_id is None:
             mode = evaluate_library_mode(base, config)
             if mode == "v1":
@@ -295,7 +454,7 @@ def has_blocking_transactions(base, config, *, exclude_rebind_op_id=None):
                     and local["bound_transaction_dir"] == canonical(t)
                     and _active_owner(base, t, local["library_id"]), "rebind_mismatch")
             _check_runtime_residue(base)
-        verify_static(base)
+        verify_static(base, strict_accepted=True)
         jobs = [load_v2_manifest(p) for p in entries(t) if p.name != EXTERNAL]
         require(len(jobs) <= 1 and not any(m.state in TERMINAL for m in jobs),
                 "pending_recovery")
@@ -315,7 +474,7 @@ def _active_owner(base, t, library):
 
 
 def _check_runtime_residue(base):
-    require(not present(base / INTENT) and not list((base / ".runtime").glob("bootstrap-seed-*"))
+    require(not any(present(base / k) for k in (INTENT, STAGING_INTENT, CLEANUP_INTENT)) and not list((base / ".runtime").glob("bootstrap-seed-*"))
             and not any(v1.find_orphan_compiling_docs(base)), "blocking_residue")
 
 
@@ -345,11 +504,11 @@ def rebind(base, source, target, *, abort=False):
 
     cfg = load_compile_runtime_config(base)
     source, target = (p if p.is_absolute() else base / p for p in (source, target))
-    old, new = [validate_transaction_dir(base, p) for p in (source, target)]
+    old, new = [validate_v2_transaction_dir(base, p) for p in (source, target)]
     require(not overlaps(old, new), "overlapping_transaction_directories")
     cfg = replace(cfg, transaction_dir=source)
     with library_locks(base, *([source] if abort else [source, target])):
-        require([validate_transaction_dir(base, p) for p in (source, target)] == [old, new],
+        require([validate_v2_transaction_dir(base, p) for p in (source, target)] == [old, new],
                 "directory_changed")
         local = local_binding(base)
         library = local["library_id"]
@@ -360,7 +519,7 @@ def rebind(base, source, target, *, abort=False):
         if abort:
             return _abort_rebind(base, cfg, target, local, op)
         _check_runtime_residue(base)
-        verify_static(base)
+        verify_static(base, strict_accepted=True)
         if not op:
             require(evaluate_library_mode(base, cfg) == "v2_active"
                     and not has_blocking_transactions(base, cfg).has_blocking

@@ -12,14 +12,28 @@ scripts/search.py — 渐进式三层检索脚本
 
 import json
 import logging
+from contextlib import nullcontext
 import os
 import re
 import sys
 import time
+import threading
 from datetime import timezone, timedelta
 from pathlib import Path
 
 import yaml
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from api.publish_reader import active_snapshot, check_output, snapshot_for, bind_snapshot
+from api.publish_binding import PublishError
+
+
+class CacheScopeConflict(PublishError):
+    pass
+
+
+_CACHE_LOCK = threading.Lock()
 
 if __package__:
     from .model_errors import is_quota_error
@@ -47,7 +61,9 @@ def get_llm_client():
         for line in env_file.read_text(encoding="utf-8").splitlines():
             if "=" in line and not line.startswith("#"):
                 k, v = line.split("=", 1)
-                os.environ.setdefault(k.strip(), v.strip())
+                if k.strip().upper() in {"OPENAI_API_KEY", "OPENAI_BASE_URL", "SEARCH_MODEL",
+                                        "SCORE_ENABLE_THINKING", "ANSWER_ENABLE_THINKING"}:
+                    os.environ.setdefault(k.strip(), v.strip())
     api_key = os.environ.get("OPENAI_API_KEY")
     if not api_key:
         raise RuntimeError("未找到 OPENAI_API_KEY，请在 .env 中配置。")
@@ -334,7 +350,8 @@ _LAYER2_CACHE_MAX = 64  # 最多缓存条目(防无界增长)
 
 def _layer2_cache_reset():
     """清空缓存(测试用)。"""
-    _LAYER2_CACHE.clear()
+    with _CACHE_LOCK:
+        _LAYER2_CACHE.clear()
 
 
 def _layer2_cache_get(key):
@@ -359,7 +376,7 @@ def _layer2_cache_put(key, scores):
 
 
 def layer2_score(query: str, candidates: list[dict], client,
-                 model: str, top_k: int = 5) -> list[dict]:
+                 model: str, top_k: int = 5, *, cache_scope=None) -> list[dict]:
     """Layer 2：LLM 对候选摘要进行相关性评分。
 
     Big-Loop #5: 结果按 (query, 候选 id 元组) 缓存 60s,同查询复用(ADR-17)。
@@ -371,7 +388,22 @@ def layer2_score(query: str, candidates: list[dict], client,
     cand_key = tuple(sorted(d["id"] for d in candidates))
     cache_key = (query, cand_key)
 
-    scores = _layer2_cache_get(cache_key)
+    snap = active_snapshot()
+    if snap:
+        if cache_scope is not None and tuple(cache_scope) != snap.cache_scope:
+            raise CacheScopeConflict("cache_scope_conflict")
+        cache_scope = snap.cache_scope
+    if cache_scope is not None:
+        versions = []
+        for doc in candidates:
+            state = snap.documents.get(doc["id"], {}) if snap else doc
+            if not state.get("compile_id") or not state.get("doc_version_id") or any(
+                    doc.get(k, state[k]) != state[k] for k in ("doc_version_id", "compile_id")):
+                raise CacheScopeConflict("candidate_version_conflict")
+            versions.append((doc["id"], state["doc_version_id"], state["compile_id"]))
+        cache_key = (*cache_scope, query, tuple(sorted(versions)))
+    with _CACHE_LOCK:
+        scores = _layer2_cache_get(cache_key)
     if scores is None:
         # 构建候选摘要上下文
         docs_text = "\n---\n".join(
@@ -385,7 +417,8 @@ def layer2_score(query: str, candidates: list[dict], client,
         result = llm_call_json(client, model, SCORE_SYSTEM, user_prompt,
                                enable_thinking=score_thinking)
         scores = result.get("scores", [])
-        _layer2_cache_put(cache_key, scores)
+        with _CACHE_LOCK:
+            _layer2_cache_put(cache_key, scores)
 
     # 排序并筛选 Top-K(缓存的是原始 scores,top_k 在此应用)
     scores_sorted = sorted(scores, key=lambda x: x.get("score", 0), reverse=True)
@@ -397,6 +430,9 @@ def layer2_score(query: str, candidates: list[dict], client,
 # ─── Layer 3：精确回答 + 引用 ─────────────────────────────────────────────────
 
 def load_full_text(doc_id: str) -> str:
+    snap = snapshot_for(BASE_DIR)
+    if snap:
+        return snap.texts[doc_id][:15000]
     txt_path = RAW_DIR / f"{doc_id}.txt"
     if txt_path.exists():
         # 限制单文档最多 15000 字符（约 10K token）
@@ -405,6 +441,9 @@ def load_full_text(doc_id: str) -> str:
 
 
 def load_summary_full(doc_id: str) -> dict:
+    snap = snapshot_for(BASE_DIR)
+    if snap:
+        return snap.summaries[doc_id]
     p = WIKI_DIR / f"{doc_id}.summary.yaml"
     if p.exists():
         with open(p, "r", encoding="utf-8") as f:
@@ -414,6 +453,12 @@ def load_summary_full(doc_id: str) -> dict:
 
 def _load_ontology() -> dict:
     """加载全局本体树 + 实体关系供查询扩展用(缺失/为空 → 返回空 dict,降级纯 BM25)。"""
+    snap = snapshot_for(BASE_DIR)
+    if snap:
+        from scripts.ontology import infer_cross_doc_relations
+        edges = snap.entity["edges"]
+        return dict(snap.ontology, entity_relations=edges + infer_cross_doc_relations(
+            edges, ontology_tree=snap.ontology["ontology_tree"]))
     if not GLOBAL_ONTOLOGY_FILE.exists():
         return {}
     try:
@@ -471,7 +516,12 @@ def layer3_answer(query: str, top_docs: list[dict],
     ))
 
 
-def _build_layer3_context(query: str, top_docs: list[dict], index: dict,
+def _build_layer3_context(query, top_docs, index, history=None):
+    result = _build_layer3_context_detailed(query, top_docs, index, history)
+    return result[:2] if result else None
+
+
+def _build_layer3_context_detailed(query: str, top_docs: list[dict], index: dict,
                           history: list[dict] | None = None):
     """构建 Layer3 的 user_prompt + sources_section。
 
@@ -480,6 +530,7 @@ def _build_layer3_context(query: str, top_docs: list[dict], index: dict,
     Big-Loop #8: history 携带多轮对话(最近若干轮),注入 prompt 让 LLM
     解析追问代词(如"它的延迟要求"中的"它")。None/空 → 不注入(向后兼容)。
     """
+    used_docs = []
     context_parts = []
     sources = []
     total_chars = 0
@@ -494,6 +545,8 @@ def _build_layer3_context(query: str, top_docs: list[dict], index: dict,
             full_text = load_full_text(doc_id)
             summary = load_summary_full(doc_id)
         except (OSError, UnicodeError):
+            if active_snapshot():
+                raise PublishError("snapshot_corrupt") from None
             logger.warning("文档证据暂时不可读，跳过该项")
             continue
 
@@ -508,6 +561,7 @@ def _build_layer3_context(query: str, top_docs: list[dict], index: dict,
         available = CHAR_BUDGET - total_chars
         context_parts.append(doc_ctx[:available])
         total_chars += min(len(doc_ctx), available)
+        used_docs.append(doc)
         sources.append(f"- [{doc_id}] 《{title}》")
 
     if not context_parts:
@@ -532,25 +586,26 @@ def _build_layer3_context(query: str, top_docs: list[dict], index: dict,
 
     user_prompt = f"查询问题: {query}{history_block}\n\n参考文档:{context}"
     sources_section = "\n\n---\n📎 **引用来源:**\n" + "\n".join(sources)
-    return user_prompt, sources_section
+    return user_prompt, sources_section, used_docs
 
 
 def layer3_answer_stream(query: str, top_docs: list[dict],
                          client, model: str, index: dict,
                          contradictions: list[dict] | None = None,
-                         history: list[dict] | None = None):
+                         history: list[dict] | None = None, *, prepared_context=...):
     """Layer 3 流式版(Big-Loop #5):逐 token yield 答案,末尾 yield 提示+来源。
 
     真流式:首 token 不等全生成(感知延迟从"总时长"降到"首 token")。
     无候选文档 → yield 提示并返回。
     Big-Loop #8: history 携带多轮对话,透传给 _build_layer3_context。
     """
-    built = _build_layer3_context(query, top_docs, index, history=history)
+    built = (_build_layer3_context_detailed(query, top_docs, index, history=history)
+             if prepared_context is ... else prepared_context)
     if built is None:
         yield "⚠️ 未找到相关文档，请调整查询关键词或扩充知识库。"
         return
 
-    user_prompt, sources_section = built
+    user_prompt, sources_section, top_docs = built
 
     # Big-Loop #5: Layer3 默认关思考(首 token ~0.4s,11x 提速)。
     # 全文已 Stuffing,思考非必需;操作侧可设 ANSWER_ENABLE_THINKING=true 开回质量模式。
@@ -588,7 +643,7 @@ def _build_contradiction_hint(top_docs: list[dict],
             contradictions_for_docs, extract_effective_contradictions, load_contradictions,
         )
         if contradictions is None:
-            contradictions = extract_effective_contradictions(load_contradictions())
+            contradictions = [] if active_snapshot() else extract_effective_contradictions(load_contradictions())
     except Exception:
         return ""
     hits = contradictions_for_docs(top_ids, contradictions)
@@ -609,14 +664,26 @@ def _build_contradiction_hint(top_docs: list[dict],
 
 # ─── 主检索流程 ──────────────────────────────────────────────────────────────
 
-def search(query: str, client, verbose: bool = True) -> str:
+def search(query: str, client, verbose: bool = True, *, used_docs_out=None) -> str:
+    if not active_snapshot():
+        standalone = snapshot_for(BASE_DIR)
+        if standalone:
+            from scripts.logger import bind_log_directory
+            from scripts.consistency import audit_context
+            with bind_snapshot(standalone), bind_log_directory(standalone.base / "wiki"), audit_context(
+                    base=standalone.base):
+                return search(query, client, verbose, used_docs_out=used_docs_out)
     search_model = os.environ.get("SEARCH_MODEL", "gpt-4o")
 
     # 加载全局索引
-    if not INDEX_FILE.exists():
+    snap = active_snapshot()
+    if (snap and not snap.index["documents"]) or (not snap and not INDEX_FILE.exists()):
         return "⚠️ 知识库索引为空，请先运行 ingest.py 和 compile.py。"
-    with open(INDEX_FILE, "r", encoding="utf-8") as f:
-        index = yaml.safe_load(f) or {"documents": []}
+    if snap:
+        index = snap.index
+    else:
+        with open(INDEX_FILE, "r", encoding="utf-8") as f:
+            index = yaml.safe_load(f) or {"documents": []}
 
     if not index.get("documents"):
         return "⚠️ 知识库中暂无文档。"
@@ -649,15 +716,28 @@ def search(query: str, client, verbose: bool = True) -> str:
     # Layer 3
     if verbose:
         print("[Layer 3] 生成精确回答...")
-    answer = layer3_answer(query, top_docs, client, search_model, index)
+    if snap:
+        from scripts.consistency import load_contradictions, extract_effective_contradictions
+        context = _build_layer3_context_detailed(query, top_docs, index)
+        top_docs = context[2] if context else []
+        if used_docs_out is not None:
+            used_docs_out.extend(top_docs)
+        answer = "".join(layer3_answer_stream(query, top_docs, client, search_model, index,
+            contradictions=extract_effective_contradictions(load_contradictions()), prepared_context=context))
+    else:
+        answer = layer3_answer(query, top_docs, client, search_model, index)
 
-    from scripts.logger import global_logger
+    from scripts.logger import _DEFAULT_GLOBAL_LOGGER, _log_directory, bind_log_directory, global_logger
     used_docs = ", ".join(d["id"] for d in top_docs)
-    global_logger.log(
-        action="search",
-        target=query,
-        details=f"Used docs: {used_docs}"
-    )
+    default = global_logger is _DEFAULT_GLOBAL_LOGGER
+    scope = (bind_log_directory(snap.base / "wiki")
+             if snap and default and _log_directory.get() is None else nullcontext())
+    with scope:
+        if snap:
+            directory = _log_directory.get() if default else None
+            actual_path = directory / "log.md" if directory is not None else global_logger.log_file
+            check_output(snap.base, actual_path)
+        global_logger.log(action="search", target=query, details=f"Used docs: {used_docs}")
 
     return answer
 
@@ -671,7 +751,9 @@ def main():
         for line in env_file.read_text(encoding="utf-8").splitlines():
             if "=" in line and not line.startswith("#"):
                 k, v = line.split("=", 1)
-                os.environ.setdefault(k.strip(), v.strip())
+                if k.strip().upper() in {"OPENAI_API_KEY", "OPENAI_BASE_URL", "SEARCH_MODEL",
+                                        "SCORE_ENABLE_THINKING", "ANSWER_ENABLE_THINKING"}:
+                    os.environ.setdefault(k.strip(), v.strip())
 
     client = get_llm_client()
 

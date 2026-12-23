@@ -2248,10 +2248,20 @@ def test_rf03a_all_v1_writes_block_before_parse(published_case, tmp_path):
     from test_publish_locks_and_binding import snapshot
     tc, rt, _ = published_case
     before = snapshot(tmp_path)
-    for method, route in (("POST", "upload"), ("POST", "ingest"), ("POST", "docs/doc_A/recompile"),
-                          ("DELETE", "docs/doc_A")):
-        refused(tc.request(method, "/api/v1/" + route, content=b"bad",
-                           headers={"Content-Type": "multipart/form-data"}), "v2_write_pipeline_pending")
+    for route in ("upload", "ingest"):
+        response = tc.post("/api/v1/" + route, content=b"bad",
+                           headers={"Content-Type": "multipart/form-data"})
+        assert response.status_code == 400
+        duplicate = tc.post("/api/v1/" + route, files={"file": ("a.txt", b"doc_A"*500)})
+        result = duplicate.json()
+        assert result["skipped"] is True and result["job_id"] is None
+        assert result["generation_id"] == "G1" and result["doc_id"] == "doc_A"
+    assert tc.post("/api/v1/docs/missing/recompile").status_code == 404
+    assert tc.delete("/api/v1/docs/missing").status_code == 404
+    # Only an empty upload intake directory may have been created.
+    assert {k:v for k,v in snapshot(tmp_path).items() if v is not None} == {
+        k:v for k,v in before.items() if v is not None}
+    before = snapshot(tmp_path)
     rt.readiness.mark_recovery_required("test")
     refused(tc.post("/api/v1/upload"), "recovery_required", 503)
     assert snapshot(tmp_path) == before
@@ -2292,13 +2302,14 @@ def test_rf03a_projection_and_sync_search(published_case, tmp_path, changed):
             data = yaml.safe_load(a.index.read_bytes())
             data["documents"][2]["title" if changed == "title" else "abstract_short"] = "new"
             a.index.write_bytes(yaml.safe_dump(data).encode())
-        refused(tc.post("/api/v1/search", json={"query": "test"}),
-                "legacy_view_diverged_from_published")
-        refused(tc.post(AUDIT), "legacy_view_diverged_from_published")
+        assert tc.post("/api/v1/search", json={"query": "test"}).status_code == 200
         assert provider.chat.completions.create.call_count == 1
         data = tc.get(AUDIT).json()
-        assert data["input_current"] is False
-        assert [r["doc_b"] for r in data["effective_contradictions"]] == ["doc_B"]
+        assert data["input_current"] is True
+        assert [r["doc_b"] for r in data["effective_contradictions"]] == ["doc_B", "doc_C"]
+        provider.chat.completions.create.side_effect = [a.response(a.row(), a.row("C"))]
+        assert tc.post(AUDIT).json()["publish_confirmed"]
+        assert provider.chat.completions.create.call_count == 2
         docs = [{"id": "doc_A"}, {"id": "doc_B"}]
 
         def stream(*args, contradictions, **kw):
@@ -2319,12 +2330,12 @@ def test_rf03a_drift_during_inference_preserves_report(published_case):
     before = a.main.read_bytes()
 
     def change(**kwargs):
-        (a.raw / "doc_B.txt").write_text("drift")
+        assert tc.delete("/api/v1/docs/doc_B").json()["generation_id"] == "G2"
         return a.response(a.row(), a.row("C"))
     provider = MagicMock()
     provider.chat.completions.create.side_effect = change
     with patch("api.main.get_llm_client", return_value=provider):
-        refused(tc.post(AUDIT), "legacy_view_diverged_from_published")
+        refused(tc.post(AUDIT), "input_changed")
     assert a.main.read_bytes() == before
 
 
@@ -2362,10 +2373,9 @@ def test_p6_indexless_api_allows_search_and_audit_until_drift(tmp_path, statuses
         assert "知识库索引为空" in search.json()["answer"]
         assert not index.exists()
         put(index, {"documents": [{"id": "a", "abstract_short": "new entry"}]})
-        assert tc.get(AUDIT).json()["input_current"] is False
-        refused(tc.post(AUDIT), "legacy_view_diverged_from_published")
-        refused(tc.post("/api/v1/search", json={"query": "test"}),
-                "legacy_view_diverged_from_published")
+        assert tc.get(AUDIT).json()["input_current"] is True
+        assert tc.post(AUDIT).status_code == 200
+        assert "知识库索引为空" in tc.post("/api/v1/search", json={"query": "test"}).json()["answer"]
 
 
 def test_p6_search_environment_tracks_replaced_mapping(monkeypatch):

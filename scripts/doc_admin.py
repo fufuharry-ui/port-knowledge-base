@@ -29,6 +29,24 @@ META_DIR = BASE_DIR / "meta"
 ACTIVE_JOB_FIELDS = ("compile_job_id", "compile_started_at", "compile_deadline")
 
 
+def _guard(fn):
+    from functools import wraps
+    from inspect import signature
+    params = signature(fn)
+
+    @wraps(fn)
+    def write(*args, **kwargs):
+        if not __package__:
+            import sys
+            sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from api.publish_binding import legacy_write
+        bound = params.bind(*args, **kwargs).arguments
+        binding = (bound["doc_id"], bound["job_id"]) if "job_id" in bound else None
+        with legacy_write(bound.get("base_dir") or BASE_DIR, binding=binding):
+            return fn(*args, **kwargs)
+    return write
+
+
 def edges_excluding_doc(edges, doc_id: str):
     """从边列表移除涉及 doc_id 的边(纯函数,删除时清理图用)。
 
@@ -52,6 +70,7 @@ def edges_excluding_doc(edges, doc_id: str):
     return out
 
 
+@_guard
 def remove_doc(doc_id: str, base_dir: Path | None = None) -> dict:
     """删除文档的全部产物 + 清理 index/KG/entity_relations 引用。
 
@@ -161,6 +180,7 @@ def read_doc_meta(doc_id: str, base_dir: Path | None = None) -> dict | None:
         return yaml.safe_load(handle) or {}
 
 
+@_guard
 def prepare_doc_compile(doc_id: str, base_dir: Path | None = None) -> dict:
     """编译前置:原子地把状态置为 compiling 并清除旧错误字段。
 
@@ -182,6 +202,7 @@ def prepare_doc_compile(doc_id: str, base_dir: Path | None = None) -> dict:
     return {"doc_id": doc_id, "prepared": True}
 
 
+@_guard
 def bind_doc_compile_job(
     doc_id: str,
     job_id: str,
@@ -209,6 +230,7 @@ def bind_doc_compile_job(
     return True
 
 
+@_guard
 def clear_doc_compile_job(doc_id: str, *, base_dir: Path | None = None) -> bool:
     """原子地剥离全部活动 job 字段;不改变文档状态。meta 不存在返回 False。"""
     path = _raw_dir(base_dir) / f"{doc_id}.meta.yaml"
@@ -221,6 +243,7 @@ def clear_doc_compile_job(doc_id: str, *, base_dir: Path | None = None) -> bool:
     return True
 
 
+@_guard
 def write_doc_compile_result(
     doc_id: str,
     status: str,
@@ -254,6 +277,7 @@ def write_doc_compile_result(
     return True
 
 
+@_guard
 def recompile_doc(doc_id: str) -> dict:
     """重置文档状态并准备重编译(供 error 文档重试)。
 

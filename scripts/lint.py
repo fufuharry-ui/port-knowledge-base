@@ -82,6 +82,9 @@ def _valid_item(item, ids):
             and all(_valid_id(d) and d in ids for d in docs) and len(set(docs)) >= 2)
 
 
+from api.publish_reader import active_snapshot, check_output, snapshot_for, bind_snapshot
+
+
 class Linter:
     def __init__(self, base_dir="."):
         self.base_dir = Path(base_dir)
@@ -93,7 +96,8 @@ class Linter:
     def detect_orphan_pages(self) -> list[str]:
         self.orphans_status, self.relations_source, self.orphans_error = "failed", None, None
         try:
-            ids = {doc["id"] for doc in _documents(self.wiki_dir)}
+            snap = snapshot_for(self.base_dir)
+            ids = {doc["id"] for doc in (snap.index["documents"] if snap else _documents(self.wiki_dir))}
         except FileNotFoundError:
             self.orphans_error = "index_missing"
             return []
@@ -101,7 +105,10 @@ class Linter:
             self.orphans_error = "index_corrupt"
             return []
         linked = set()
-        source, edges = _relations(self.meta_dir / "relations")
+        if snap:
+            source, edges = "knowledge_graph", [(e["source"], e["target"]) for e in snap.kg["edges"]]
+        else:
+            source, edges = _relations(self.meta_dir / "relations")
         if edges is None:
             if ids or source != "relations_unavailable":
                 self.orphans_error = source
@@ -121,7 +128,8 @@ class Linter:
         self.contradictions_status, self.contradictions_error = "failed", None
         self.checked_docs_count = self.total_docs_count = 0
         try:
-            docs = _documents(self.wiki_dir)
+            snap = snapshot_for(self.base_dir)
+            docs = snap.index["documents"] if snap else _documents(self.wiki_dir)
         except Exception:
             self.contradictions_error = "index_unavailable"
             return []
@@ -155,6 +163,13 @@ class Linter:
     def run_lint(self, orphans=None, missing=None, contradictions=None, *,
                  missing_concepts_status=None, client_factory=None):
         """复用已给定结果。未提供的检测项只执行一次。"""
+        if not active_snapshot():
+            snap = snapshot_for(self.base_dir)
+            if snap:
+                with bind_snapshot(snap):
+                    return self.run_lint(orphans, missing, contradictions,
+                                         missing_concepts_status=missing_concepts_status,
+                                         client_factory=client_factory)
         print("🔍 知识库健康审查开始")
         if orphans is None:
             orphans = self.detect_orphan_pages()
@@ -211,6 +226,8 @@ class Linter:
             lock = _WRITE_LOCKS.setdefault(path.resolve(), threading.Lock())
         with lock:
             try:
+                if active_snapshot():
+                    check_output(self.base_dir, path)
                 durable_fs.durable_write_bytes(path, "\n".join(lines).encode("utf-8"))
                 report["persisted"] = True
             except Exception:
@@ -219,6 +236,8 @@ class Linter:
                 sink = logger.global_logger
                 if sink is _DEFAULT_LOGGER:
                     sink = logger.ActivityLogger(self.wiki_dir)
+                if active_snapshot():
+                    check_output(self.base_dir, sink.log_file)
                 sink.log(action="lint", target="wiki/index.yaml",
                          details=f"{run_id} {overall} {path.name} persisted={report['persisted']}")
                 report["log_recorded"] = True

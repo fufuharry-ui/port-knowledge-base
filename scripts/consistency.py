@@ -277,11 +277,12 @@ def _pair_key(a, b):
     return json.dumps(sorted((a, b)), ensure_ascii=False, separators=(",", ":"))
 
 
-def _doc_evidence(doc: dict, raw_dir: Path) -> dict:
+def _doc_evidence(doc: dict, raw_dir: Path, *, snapshot=None) -> dict:
     """Hash the complete source independently of the excerpt actually disclosed."""
     summary = doc.get("abstract_short") or doc.get("abstract") or ""
     try:
-        raw = (raw_dir / f"{doc['id']}.txt").read_bytes().decode("utf-8")
+        raw = (snapshot.texts[doc["id"]] if snapshot else
+               (raw_dir / f"{doc['id']}.txt").read_bytes().decode("utf-8"))
     except FileNotFoundError:
         raw = None
     if not (summary.strip() or (raw or "").strip()):
@@ -311,7 +312,12 @@ def _pair(a, b, evidence):
     if evidence.get(a) and evidence.get(b):
         for field in ("full_text_sha256", "evidence_excerpt_sha256"):
             pair[field] = {d: evidence[d][field] for d in (a, b)}
-        pair["pair_evidence_hash"] = _digest(pair["full_text_sha256"])
+        if "library_id" in evidence[a]:
+            pair["pair_evidence_hash"] = _digest({d: {k:evidence[d][k] for k in (
+                "library_id", "doc_version_id", "compile_id", "title", "full_text_sha256")}
+                for d in (a, b)})
+        else:
+            pair["pair_evidence_hash"] = _digest(pair["full_text_sha256"])
     return pair
 
 
@@ -487,6 +493,29 @@ def _inputs(base, model, *, index=None, kg_file=None, entity_file=None, raw_dir=
     configured = os.getenv("RELATE_MODEL") or os.getenv("SEARCH_MODEL") or "gpt-4o"
     identity = dict(model=model, configured_model=configured, version=RULE_VERSION, threshold=MIN_CONFIDENCE,
                     types=sorted(STRONG_RELATION_TYPES), prompt=BATCH_CONTRADICTION_SYSTEM)
+    from api.publish_reader import snapshot_for
+    snap = snapshot_for(base)
+    if snap:
+        evidence = {}
+        for doc in snap.index["documents"]:
+            key = doc["id"]
+            try:
+                value = _doc_evidence(doc, None, snapshot=snap)
+            except ValueError as exc:
+                if str(exc) != "missing_evidence":
+                    raise
+                value = None
+            if value is None:
+                evidence[key] = None
+                continue
+            value.update(library_id=snap.row["library_id"], doc_version_id=doc["doc_version_id"],
+                         compile_id=doc["compile_id"])
+            evidence[key] = value
+        pairs = [p for p in find_contradiction_candidates(snap.kg["edges"], snap.entity["edges"])
+                 if set(p) <= evidence.keys()]
+        identity.update(generation=snap.cache_scope, candidates=pairs)
+        error = "missing_evidence" if None in evidence.values() else None
+        return Inputs(pairs, evidence, _digest(identity), error)
     try:
         files = [base / "wiki/index.yaml", kg_file or base / "meta/relations/knowledge_graph.yaml",
                  entity_file or base / "meta/ontology/entity_relations.yaml"]
@@ -549,6 +578,29 @@ def extract_effective_contradictions(report, *, base_dir=None, verify_live=True)
         return []
     live = _live_inputs(Path(base_dir or _context().base), report) if verify_live else None
     return _project(report, live)
+
+
+def project_active_report(report, base):
+    """Return a live projection without modifying the archived run or its reference."""
+    if not report.get("model") or not report.get("publish_confirmed"):
+        return dict(report, pair_results=[], effective_pair_verdicts={}, contradictions=[],
+                    effective_contradictions=[], total=0, conflict_count=0, conflicts_count=0,
+                    candidates_total=0, candidates_checked=0, judged_count=0, failed_count=0,
+                    pending_count=0, failed_pairs=[], no_conflict_count=0)
+    live = _live_inputs(base, report)
+    eligible = {_pair_key(a,b): _pair(a,b,live.evidence)["pair_evidence_hash"] for a,b in live.candidates}
+
+    def current(row):
+        key = _pair_key(row["doc_a"], row["doc_b"])
+        return (key in eligible and bool(eligible[key]) and key == row["pair_key"]
+                and eligible[key] == row["pair_evidence_hash"])
+
+    rows = [r for r in report["pair_results"] if current(r)]
+    verdicts = {k:r for k,r in report["effective_pair_verdicts"].items() if current(r)}
+    result = dict(report, pair_results=rows, effective_pair_verdicts=verdicts)
+    result.update(_summary(rows, live.error))
+    result["effective_contradictions"] = _project(result, live)
+    return result
 
 
 def _status(n, judged, error):
@@ -687,11 +739,15 @@ class Store:
             raise ValueError
         return state, False
 
+    def _output(self, path):
+        from api.publish_reader import active_snapshot, check_output
+        return check_output(active_snapshot().base, path) if active_snapshot() else path
+
     def _commit(self, state):
         # All fallible candidate validation precedes this single visibility change.
         ready = self.directory / "publication.ready"
-        durable_write_bytes(ready, self._record(state))
-        os.replace(ready, self.decision)
+        durable_write_bytes(self._output(ready), self._record(state))
+        os.replace(self._output(ready), self._output(self.decision))
 
     def snapshot(self, rid, digest):
         data = self.archive(rid).read_bytes()
@@ -781,7 +837,7 @@ class Store:
         history = {k: state.get(k) for k in ("last_complete_run_id", "last_complete_run_sha256")}
         try:
             archive = self.archive(rid)
-            durable_write_yaml(archive, report, no_overwrite=True)
+            durable_write_yaml(self._output(archive), report, no_overwrite=True)
             digest = _hash(archive.read_bytes())
             if self.snapshot(rid, digest) != report:
                 raise ValueError
@@ -799,13 +855,13 @@ class Store:
             state_hash = _hash(yaml.dump(new_state, allow_unicode=True, sort_keys=False).encode())
             pending = dict(mains=[before[0], main_hash], states=[before[1], state_hash])
             original = _optional_bytes(self.state)
-            durable_write_bytes(self.decision, self._record(state, pending))
-            durable_write_yaml(self.path, main)
+            durable_write_bytes(self._output(self.decision), self._record(state, pending))
+            durable_write_yaml(self._output(self.path), main)
             if _hash(self.path.read_bytes()) != main_hash:
                 raise ValueError
             confirmed = None
             try:
-                durable_write_yaml(self.state, new_state)
+                durable_write_yaml(self._output(self.state), new_state)
                 if _hash(self.state.read_bytes()) != state_hash or _hash(self.path.read_bytes()) != main_hash:
                     raise ValueError
                 confirmed = self._confirmed(new_state, live)
@@ -817,7 +873,7 @@ class Store:
                 else:
                     # Compatibility mirror only. Recovery does not depend on this write.
                     if original is not None and _optional_bytes(self.state) != original:
-                        durable_write_bytes(self.state, original)
+                        durable_write_bytes(self._output(self.state), original)
                     raise
             try:
                 fsync_parent_directory(self.decision)
@@ -862,6 +918,24 @@ def _retry_pairs(previous, base_run_id, frozen):
     return retry
 
 
+@contextmanager
+def _input_guard(ctx, base):
+    from api.publish_reader import bind_snapshot, snapshot_for
+    if ctx.publish_guard is not nullcontext:
+        with ctx.publish_guard():
+            yield
+        return
+    from api.publish_transactions import PUBLISH_STATE_LOCK
+    with PUBLISH_STATE_LOCK:
+        with bind_snapshot(None):
+            snap = snapshot_for(base)
+        if snap:
+            with bind_snapshot(snap):
+                yield
+            return
+    yield
+
+
 def run_consistency_check(client, model: str, *, kg_file=None, entity_file=None, out_file=None,
                           index=None, raw_dir=None, batch_size=5, timeout=60,
                           retry_failed_only=False, base_run_id=None, cancel_event=None) -> dict:
@@ -875,10 +949,13 @@ def run_consistency_check(client, model: str, *, kg_file=None, entity_file=None,
     try:
         started = time.monotonic()
         _check_cancel(event)
-        with ctx.publish_guard():
-            before = store.identity()
         options = dict(index=index, raw_dir=raw_dir, kg_file=kg_file, entity_file=entity_file)
-        frozen = _inputs(store.base, model, **options)
+        from api.publish_reader import active_snapshot
+        with _input_guard(ctx, store.base):
+            before = store.identity()
+            frozen = _inputs(store.base, model, **options) if active_snapshot() else None
+        if frozen is None:
+            frozen = _inputs(store.base, model, **options)
         if retry_failed_only:
             previous, state = store.load(frozen)
             pairs = _retry_pairs(previous, base_run_id, frozen)
@@ -906,7 +983,7 @@ def run_consistency_check(client, model: str, *, kg_file=None, entity_file=None,
                       duration_ms=round((time.monotonic() - started) * 1000))
         report["effective_contradictions"] = _project(report, frozen)
         _check_cancel(event)
-        with ctx.publish_guard():
+        with _input_guard(ctx, store.base):
             live = _inputs(store.base, model, **options)
             if live.fingerprint != frozen.fingerprint:
                 raise ConsistencyConflict("input_changed")

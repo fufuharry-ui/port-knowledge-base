@@ -16,6 +16,10 @@ from datetime import datetime, timezone, timedelta
 from pathlib import Path
 import yaml
 
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from api.publish_binding import guard_writer
+
 if __package__:
     from .model_errors import is_quota_error
 else:  # python scripts/relate.py <doc_id>
@@ -47,7 +51,9 @@ def _load_env():
         for line in env_file.read_text(encoding="utf-8").splitlines():
             if "=" in line and not line.startswith("#"):
                 k, v = line.split("=", 1)
-                os.environ.setdefault(k.strip(), v.strip())
+                if k.strip() in {"OPENAI_API_KEY", "OPENAI_BASE_URL", "COMPILE_MODEL",
+                                  "RELATE_MODEL", "ONTOLOGY_MODEL"}:
+                    os.environ.setdefault(k.strip(), v.strip())
 
 
 def get_llm_client():
@@ -136,6 +142,10 @@ def detect_relations(doc_id, client, model, *, index=None, summary=None):
     seen = set()
     relations = []
     for r in result.get("relations", []):
+        if "pkb_v2" in sys._xoptions:
+            score = r.get("confidence")
+            if type(score) not in (int, float) or not 0 <= score <= 1:
+                raise ValueError("invalid_confidence")
         t = r.get("target_doc_id", "")
         if (t in valid_ids and r.get("type") in RELATION_TYPES
                 and float(r.get("confidence", 0)) >= CONFIDENCE_THRESHOLD
@@ -145,6 +155,7 @@ def detect_relations(doc_id, client, model, *, index=None, summary=None):
     return relations
 
 
+@guard_writer
 def write_relations(doc_id, relations):
     RELATIONS_DIR.mkdir(parents=True, exist_ok=True)
     out = {"doc_id": doc_id, "detected_at": datetime.now(TZ_CST).isoformat(),
@@ -154,6 +165,7 @@ def write_relations(doc_id, relations):
     print(f"  [OK] 关系写入完成 ({len(relations)} 条)")
 
 
+@guard_writer
 def update_kg(doc_id, relations):
     kg = {"edges": []}
     if KG_FILE.exists():
@@ -183,6 +195,7 @@ ENTITY_SYSTEM = """你是一个领域本体工程师，识别**同一文档内�
 严格 JSON: {"relations": [{"source": "术语A", "target": "术语B", "type": "depends_on", "confidence": 0.85, "evidence": "证据(30字内)"}]}"""
 
 
+@guard_writer
 def extract_entity_relations(doc_id, client, model, *, index=None, summary=None):
     """抽取某文档术语间的实体级关系,合并写入 entity_relations.yaml。"""
     if summary is None:
@@ -214,6 +227,10 @@ def extract_entity_relations(doc_id, client, model, *, index=None, summary=None)
     seen = set()
     relations = []
     for r in result.get("relations", []):
+        if "pkb_v2" in sys._xoptions:
+            score = r.get("confidence")
+            if type(score) not in (int, float) or not 0 <= score <= 1:
+                raise ValueError("invalid_confidence")
         s, t = r.get("source"), r.get("target")
         key = tuple(sorted([s, t]))
         if (s in valid_terms and t in valid_terms
@@ -233,6 +250,7 @@ def extract_entity_relations(doc_id, client, model, *, index=None, summary=None)
     return relations
 
 
+@guard_writer
 def _merge_entity_relations(doc_id, relations):
     """合并到全局 entity_relations.yaml(先移除该 doc 的旧边)。"""
     ONTOLOGY_DIR.mkdir(parents=True, exist_ok=True)
@@ -266,6 +284,7 @@ def recommend(doc_id):
         print(f"  │   └─ {r.get('evidence','')}")
 
 
+@guard_writer
 def relate_doc(doc_id, client, model, *, index=None, summary=None):
     """Run both kinds of relation detection using one document/index snapshot."""
     print(f"\n[RELATE] {doc_id}")
@@ -279,6 +298,7 @@ def relate_doc(doc_id, client, model, *, index=None, summary=None):
     extract_entity_relations(doc_id, client, model, index=index, summary=summary)
 
 
+@guard_writer
 def main():
     if len(sys.argv) < 2:
         print("用法: python scripts/relate.py <doc_id>")

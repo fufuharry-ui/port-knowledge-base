@@ -14,6 +14,10 @@ from pathlib import Path
 
 import yaml
 
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from api.publish_binding import guard_writer
+
 # ─── 路径配置 ───────────────────────────────────────────────────────────────
 
 BASE_DIR = Path(__file__).parent.parent
@@ -245,6 +249,7 @@ def prepare_ingest(staged_source: Path, *, base_dir: Path | None = None,
     )
 
 
+@guard_writer
 def publish_prepared_ingest(prepared: PreparedIngest, source_path: Path, *,
                             base_dir: Path | None = None) -> dict:
     """按旧 _write_meta 合同发布：写 raw/{doc_id}.txt 与 raw/{doc_id}.meta.yaml。
@@ -266,6 +271,7 @@ def publish_prepared_ingest(prepared: PreparedIngest, source_path: Path, *,
     return prepared.meta
 
 
+@guard_writer
 def ingest_file(file_path: Path, *, base_dir: Path | None = None) -> dict | None:
     """摄入单个文件，返回摄入结果 metadata 或 None（跳过）。
 
@@ -335,6 +341,7 @@ def _build_meta(doc_id: str, source: Path, file_hash: str,
     }
 
 
+@guard_writer
 def _write_meta(doc_id: str, source: Path, file_hash: str,
                 char_count: int, language: str,
                 status: str = "raw",
@@ -352,6 +359,7 @@ def _write_meta(doc_id: str, source: Path, file_hash: str,
 
 # ─── 入口 ────────────────────────────────────────────────────────────────────
 
+@guard_writer
 def main():
     targets = sys.argv[1:] if len(sys.argv) > 1 else [str(ORIGINALS_DIR)]
     files = []

@@ -394,6 +394,27 @@ PUBLIC_CODES = PUBLIC_DOC_ERROR_CODES | {"legacy_rollback"}
 RESERVATIONS = "id_reservations.jsonl"
 
 
+ACCEPTED_KINDS = {"upload", "recompile", "new_version", "delete"}
+JOB_SEQ_RE = re.compile(r"^j([0-9]{12})_[0-9a-f]{16}$")
+JOB_SEQ_RESERVED_PREFIX_RE = re.compile(r"^j[0-9]+_")
+MAX_JOB_SEQ = 999_999_999_999
+
+
+def parsed_job_seq(job_id: str) -> int:
+    match = JOB_SEQ_RE.fullmatch(job_id)
+    return int(match[1]) if match else 0
+
+
+def verify_job_identity(job, kind, *, legacy=False):
+    require(isinstance(job, str), "invalid_job_id")
+    seq = parsed_job_seq(job)
+    require(seq or not JOB_SEQ_RESERVED_PREFIX_RE.match(job), "invalid_sequenced_job_id")
+    if legacy:
+        require(not seq, "legacy_sequenced_job_id")
+        require(kind != "new_version", "legacy_new_version")
+    require(kind != "new_version" or seq, "new_version_requires_sequenced_job_id")
+
+
 def number(value, prefix):
     require(isinstance(value, str) and re.fullmatch(prefix + r"[1-9][0-9]*", value),
             "invalid_version")
@@ -430,40 +451,109 @@ def reservation_bytes(root):
     return path.read_bytes() if present(path) else b""
 
 
-def prove_reservations(data, rows, original):
-    jobs, generations = set(), {1}
-    versions = {(doc, meta["doc_version_id"], meta["compile_id"])
-                for doc, meta in original.items() if "compile_id" in meta}
-    ordered = sorted(rows, key=lambda r: r["reservation_watermark"]["bytes_len"])
-    # Check the claimed final line independently of receipt iteration order.
-    if data:
-        for row in ordered:
-            if row["reserved_generation_id"] is not None:
-                reservation_previous(data, row)
-    end = 0
-    for r in ordered:
-        wm = r["reservation_watermark"]
+def _reservation_order(rows, full):
+    def physical(r):
+        return (r["reservation_watermark"]["bytes_len"], r["ledger_watermark"]["bytes_len"],
+                r["reserved_generation_id"] is None, not r["allocated_ids"], r["job_id"])
+
+    if not full:
+        return sorted(rows, key=lambda r: (r["reservation_watermark"]["bytes_len"],
+                                          r["reserved_generation_id"] is None, r["job_id"]))
+    legacy, sequenced = [], {}
+    for r in rows:
+        seq = parsed_job_seq(r["job_id"])
+        if not seq:
+            require(r["kind"] != "new_version", "legacy_new_version")
+            legacy.append(r)
+        else:
+            require(seq not in sequenced, "duplicate_sequence")
+            sequenced[seq] = r
+    if legacy and sequenced:
+        for key in ("reservation_watermark", "ledger_watermark"):
+            require(max(r[key]["bytes_len"] for r in legacy) <=
+                    min(r[key]["bytes_len"] for r in sequenced.values()), "legacy_after_sequence")
+    return sorted(legacy, key=physical) + [sequenced[i] for i in sorted(sequenced)]
+
+
+def prove_reservations(data, rows, original, *, history=None, root=None, ledger=None,
+                       base_alloc_end=0, base_allocated_ids=None):
+    # Diagnose lost or misattributed physical tails before logical order errors.
+    for r in rows:
         if not data:
-            require(wm == watermark(b"") and r["reserved_generation_id"] is None,
+            require(r["reservation_watermark"] == watermark(b"") and r["reserved_generation_id"] is None,
                     "reservation_ledger_missing")
+        elif r["reserved_generation_id"] is not None:
+            reservation_previous(data, r)
+    jobs, generations = set(), {1}
+    versions = {d: number(m["doc_version_id"], "V") for d, m in original.items()}
+    compiles = {d: number(m["compile_id"], "C") if "compile_id" in m else 0
+                for d, m in original.items()}
+    full = history is not None
+    require(all((x is not None) == full for x in (root, ledger, base_allocated_ids)), "proof_context")
+    cursor = end = 0
+    if full:
+        docs = [generation(root, h)["documents"] for h in history]
+        alloc_end = base_alloc_end
+        allocated = set(base_allocated_ids)
+    for r in _reservation_order(rows, full):
+        job, doc, kind = r["job_id"], r["doc_id"], r["kind"]
+        require(token(job) and kind in ACCEPTED_KINDS, "invalid_reservation")
+        if full:
+            h = history[cursor]
+            require((r["base_generation_id"], r["base_generation_sha256"]) ==
+                    (h["generation_id"], h["generation_sha256"]), "wrong_base")
+            current = docs[cursor]
+            if kind == "upload":
+                require(doc not in allocated and doc not in current, "doc_id_reused")
+            else:
+                require(doc in allocated and doc in current and current[doc]["status"] != "deleted",
+                        "document_missing")
+            suffix = ledger_bytes(r["allocated_ids"])
+            mark = r["ledger_watermark"]
+            require(mark["bytes_len"] == alloc_end + len(suffix) and
+                    checked_prefix(ledger, mark) == ledger[:alloc_end] + suffix, "allocation_boundary")
+            alloc_end += len(suffix)
+            allocated.update(r["allocated_ids"])
+        wm = r["reservation_watermark"]
+        v, c = r["reserved_doc_version_id"], r["reserved_compile_id"]
         if r["reserved_generation_id"] is None:
-            require(r["state"] == "ROLLED_BACK" and r["reserved_doc_version_id"] is None
-                    and r["reserved_compile_id"] is None, "missing_reservation")
+            require((not full and "state" not in r or r["state"] == "ROLLED_BACK")
+                    and v is c is None, "missing_reservation")
             checked_prefix(data, wm)
+            require(not full or wm["bytes_len"] == end, "reservation_boundary")
             continue
-        require(len(reservation_previous(data, r)) == end and r["job_id"] not in jobs,
-                "reservation_chain")
-        jobs.add(r["job_id"])
+        require(len(reservation_previous(data, r)) == end and job not in jobs, "reservation_chain")
+        jobs.add(job)
         end = wm["bytes_len"]
         gen = number(r["reserved_generation_id"], "G")
         require(gen > max(generations), "generation_reused")
         generations.add(gen)
-        if r["kind"] != "delete":
-            key = (r["doc_id"], r["reserved_doc_version_id"], r["reserved_compile_id"])
-            require(key not in versions, "compile_reused")
-            versions.add(key)
+        if kind == "delete":
+            require(v is c is None, "delete_reservation")
+        else:
+            v, c = number(v, "V"), number(c, "C")
+            if kind == "upload":
+                require(doc not in versions and v == c == 1, "upload_reservation")
+            else:
+                require(doc in versions and c > compiles[doc], "compile_reused")
+                if kind == "new_version":
+                    require(v > versions[doc], "version_reused")
+                else:
+                    require(v <= versions[doc] and (not full or
+                            v == number(current[doc]["doc_version_id"], "V")), "wrong_version")
+            if kind != "recompile":
+                versions[doc] = v
+            compiles[doc] = c
+        if full:
+            committed = cursor + 1 < len(history) and history[cursor + 1]["job_id"] == job
+            require(r["state"] == ("COMMITTED" if committed else "ROLLED_BACK"), "history_order")
+            if committed:
+                cursor += 1
     require(end == len(data) and all(r["job_id"] not in jobs for r in rows
                                     if r["reserved_generation_id"] is None), "reservation_tail")
+    if full:
+        require(alloc_end == len(ledger) and cursor == len(history) - 1 and
+                allocated == {json.loads(line)["doc_id"] for line in ledger.splitlines()}, "proof_tail")
 
 
 def _verify_registry(root, ledger):
@@ -473,12 +563,14 @@ def _verify_registry(root, ledger):
 
 
 def check_row(row, library, ledger):
+    if isinstance(row, dict):
+        verify_job_identity(row.get("job_id"), row.get("kind"), legacy=set(row) == ROW_KEYS_V2_LEGACY)
     require(isinstance(row, dict) and set(row) in (ROW_KEYS_V2_LEGACY, ROW_KEYS_V2_EXT) and
             type(row["schema_version"]) is int and row["schema_version"] == 2
             and row["library_id"] == library and token(row["job_id"])
             and row["kind"] in KINDS, "invalid_receipt")
     if set(row) == ROW_KEYS_V2_EXT:
-        require(row["kind"] in {"upload", "recompile", "delete"} and token(row["doc_id"])
+        require(row["kind"] in ACCEPTED_KINDS and token(row["doc_id"])
                 and number(row["base_generation_id"], "G") and digest_ok(row["base_generation_sha256"]))
         if row["reserved_generation_id"] is not None:
             require(number(row["reserved_generation_id"], "G") > number(row["base_generation_id"], "G"))
@@ -538,8 +630,8 @@ def verify_generation(root, row, registry):
         if meta["status"] == "compiled":
             keys.add("compile_id")
             number(meta["compile_id"], "C")
-        require(set(meta) == keys and type(meta["original_present"]) is bool and version == "V1"
-                and (gen_id != "G1" or meta["status"] != "deleted" and meta.get("compile_id", "C1") == "C1"),
+        require(set(meta) == keys and type(meta["original_present"]) is bool and number(version, "V")
+                and (gen_id != "G1" or version == "V1" and meta["status"] != "deleted" and meta.get("compile_id", "C1") == "C1"),
                 "document_schema")
         expected.add(f"versions/{doc}/{version}")
         if meta["status"] == "compiled":
@@ -619,10 +711,18 @@ def verify_delta(root, previous, row):
     if row["kind"] == "delete":
         require(left and right == dict({k:v for k,v in left.items() if k != "compile_id"},
                                        status="deleted"), "delete_delta")
-    else:
+    elif row["kind"] in {"upload", "new_version"}:
+        version = row["reserved_doc_version_id"]
         if row["kind"] == "upload":
-            require(left is None and row["allocated_ids"] == [doc], "upload_delta")
-            left = dict(doc_version_id="V1", original_present=True)
+            require(left is None and row["allocated_ids"] == [doc] and version == "V1", "upload_delta")
+        else:
+            require(left and number(version, "V") > number(left["doc_version_id"], "V"), "version_delta")
+            require(f"versions/{doc}/{left['doc_version_id']}" not in after["objects"], "stale_version")
+        require(right == dict(status="compiled", original_present=True, doc_version_id=version,
+                              compile_id=row["reserved_compile_id"]), "compile_delta")
+        require(set(after["objects"][f"versions/{doc}/{version}"]) ==
+                {".owner.yaml", "original", "raw.txt", "meta.yaml"}, "version_schema")
+    else:
         require(left and right == dict(left, status="compiled", compile_id=row["reserved_compile_id"])
                 and right["doc_version_id"] == row["reserved_doc_version_id"]
                 and left.get("compile_id") != right["compile_id"], "compile_delta")
@@ -630,6 +730,17 @@ def verify_delta(root, previous, row):
     next_path = root / "generations" / row["generation_id"]
     old_index = _by_id(read(base_path / "index.yaml")["documents"])
     new_index = _by_id(read(next_path / "index.yaml")["documents"])
+    if row["kind"] != "delete":
+        folder = safe_path(root, f"versions/{doc}/{right['doc_version_id']}")
+        meta = read(folder / "meta.yaml")
+        require(meta["id"] == doc, "version_identity")
+        if row["kind"] in {"upload", "new_version"}:
+            require(new_index[doc].get("file_hash") == meta.get("file_hash") ==
+                    "sha256:" + sha((folder / "original").read_bytes()), "index_hash_mismatch")
+            require((folder / "raw.txt").read_bytes().decode("utf8").strip(), "empty_raw")
+        else:
+            require(new_index[doc].get("file_hash", meta["file_hash"]) == meta["file_hash"],
+                    "index_hash_mismatch")
     for key in old.keys() & old_index.keys():
         require(dict(old_index[key], **old[key]) == new_index[key], "unrelated_index_change")
     for key, item in new_index.items():
@@ -697,9 +808,10 @@ def _verify_static(base, pending=None, allowed_tmp=(), *, ahead=None, registry_b
                 check_row(data, library, ledger)
                 permanent[p.stem] = data
             else:
+                verify_job_identity(p.stem, data.get("kind"))
                 accepted[p.stem] = data.get("kind")
                 require(set(data) == {"job_id", "kind", "state", "library_id", "schema_version"}
-                        and data.get("state") == "ACCEPTED" and data.get("kind") in KINDS
+                        and data.get("state") == "ACCEPTED" and data.get("kind") in ACCEPTED_KINDS
                         and type(data.get("schema_version")) is int and data["schema_version"] == 2,
                         "invalid_acceptance")
     # Only a validated, still-present terminal manifest may bridge the B7 -> B9 gap.
@@ -725,17 +837,23 @@ def _verify_static(base, pending=None, allowed_tmp=(), *, ahead=None, registry_b
     prove_allocations(ledger, rows + history, ids)
     require(sum(len(r["allocated_ids"]) for r in rows) == len(ids), "duplicate_allocation")
     extended = [r for r in rows if set(r) == ROW_KEYS_V2_EXT]
-    for r in extended:
-        require(any(h["generation_id"] == r["base_generation_id"] and
-                    h["generation_sha256"] == r["base_generation_sha256"] for h in history), "wrong_base")
-        if r["allocated_ids"]:
-            require(checked_prefix(ledger, r["ledger_watermark"]).endswith(ledger_bytes(r["allocated_ids"])),
-                    "allocation_suffix")
-    prove_reservations(reservation_bytes(root), extended, generation(root, history[0])["documents"])
-    if strict_accepted:
-        for job, kind in accepted.items():
-            require((job in permanent and permanent[job]["kind"] == kind)
-                    or active_job == (job, kind), "orphan_acceptance")
+    seen = set()
+    for job in accepted.keys() | permanent.keys() | commits.keys():
+        seq = parsed_job_seq(job)
+        if seq:
+            require(seq not in seen, "duplicate_sequence")
+            seen.add(seq)
+    for job, kind in accepted.items():
+        if job in permanent:
+            require(permanent[job]["kind"] == kind, "acceptance_kind_mismatch")
+        if active_job is not None and active_job[0] == job:
+            require(active_job[1] == kind, "acceptance_kind_mismatch")
+        if strict_accepted:
+            require(job in permanent or active_job == (job, kind), "orphan_acceptance")
+    base_end = max(r["ledger_watermark"]["bytes_len"] for r in rows if set(r) == ROW_KEYS_V2_LEGACY)
+    prove_reservations(reservation_bytes(root), extended, generation(root, history[0])["documents"],
+                       history=history, root=root, ledger=ledger, base_alloc_end=base_end,
+                       base_allocated_ids={json.loads(line)["doc_id"] for line in ledger[:base_end].splitlines()})
     return current
 
 

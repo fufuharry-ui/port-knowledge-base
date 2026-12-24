@@ -14,7 +14,9 @@ import yaml
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
 
-from app.config import Settings, get_settings
+from app.config import Settings, get_settings, verify_app_library_state, recheck_app_snapshot
+from api.publish_reader import bind_snapshot
+import scripts.search as search_mod
 from app.schemas import SearchRequest, SearchResponse, Source
 from app.utils.tokenizer import jieba_tokenize
 
@@ -63,29 +65,35 @@ async def search_sync(
     2. 调用三层渐进式检索引擎
     3. 返回 answer + sources
     """
-    # jieba 预处理（增强中文召回）
-    tokens = jieba_tokenize(req.query)
-    # 将分词结果空格拼接后传入检索引擎，完全不修改 search.py
-    enhanced_query = " ".join(tokens) if tokens else req.query
-
-    # 重定向 search.py 内部的路径常量
-    import scripts.search as search_mod
-    search_mod.BASE_DIR = settings.base_dir
-    search_mod.RAW_DIR = settings.raw_dir
-    search_mod.WIKI_DIR = settings.wiki_dir
-    search_mod.INDEX_FILE = settings.index_file
-
+    snap = verify_app_library_state(settings.base_dir)
     try:
+        answer = _answer(settings, snap, req.query)
+        index = snap.index if snap else _load_index(settings)
+        response = SearchResponse(answer=answer, sources=_parse_sources(answer, index))
+    except Exception:
+        raise HTTPException(status_code=500, detail="检索暂时不可用") from None
+    recheck_app_snapshot(settings.base_dir, snap)
+    return response
+
+
+def _answer(settings, snap, query, *, stream=False):
+    query = " ".join(jieba_tokenize(query)) or query
+    if not snap:
+        search_mod.BASE_DIR = settings.base_dir
+        search_mod.RAW_DIR = settings.raw_dir
+        search_mod.WIKI_DIR = settings.wiki_dir
+        search_mod.INDEX_FILE = settings.index_file
+        run = search if stream else search_mod.search
+        return run(query, search_mod.get_llm_client(), verbose=False)
+    # Compose the read stages without the CLI's persistent activity log.
+    with bind_snapshot(snap):
+        candidates = search_mod.layer1_filter(query, snap.index, top_k=20, ontology=snap.ontology)
+        if not candidates:
+            return "没有找到相关文档。"
         client = search_mod.get_llm_client()
         model = settings.search_model
-        answer = search_mod.search(enhanced_query, client, verbose=False)
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"检索引擎错误: {exc}") from exc
-
-    index = _load_index(settings)
-    sources = _parse_sources(answer, index)
-
-    return SearchResponse(answer=answer, sources=sources)
+        docs = search_mod.layer2_score(query, candidates, client, model, top_k=5) or candidates[:3]
+        return search_mod.layer3_answer(query, docs, client, model, snap.index)
 
 
 def _sse_generator(answer: str) -> Generator[str, None, None]:
@@ -109,22 +117,12 @@ async def search_stream(
     - 后端获取完整回答后，分块推送字符（打字机效果）
     - 生产环境可替换为真正的 LLM streaming
     """
-    tokens = jieba_tokenize(q)
-    enhanced_query = " ".join(tokens) if tokens else q
-
-    import scripts.search as search_mod
-    search_mod.BASE_DIR = settings.base_dir
-    search_mod.RAW_DIR = settings.raw_dir
-    search_mod.WIKI_DIR = settings.wiki_dir
-    search_mod.INDEX_FILE = settings.index_file
-
+    snap = verify_app_library_state(settings.base_dir)
     try:
-        client = search_mod.get_llm_client()
-        answer = search_mod.search(enhanced_query, client, verbose=False)
-    except Exception as exc:
-        # 即使出错也通过 SSE 回传错误信息
-        answer = f"⚠️ 检索错误: {exc}"
-
+        answer = _answer(settings, snap, q, stream=True)
+    except Exception:
+        answer = "检索暂时不可用"
+    recheck_app_snapshot(settings.base_dir, snap)
     return StreamingResponse(
         _sse_generator(answer),
         media_type="text/event-stream",

@@ -886,6 +886,8 @@ async def wiki_index():
     CAP-PROGRESS:用 _load_document_catalog 让 raw/compiling 文档立即可见,
     而非等编译完成。搜索/QA 继续走 _load_index()(只 compiled),不污染候选。
     """
+    if active_snapshot():
+        return active_snapshot().wiki_index()
     docs = _load_document_catalog()
     return {"total_docs": len(docs), "documents": docs}
 
@@ -907,7 +909,7 @@ async def graph_data():
 
     kg_file = META_DIR / "relations" / "knowledge_graph.yaml"
     if active_snapshot():
-        edges = active_snapshot().kg["edges"]
+        return active_snapshot().graph()
     elif kg_file.exists():
         try:
             with open(kg_file, "r", encoding="utf-8") as f:
@@ -990,6 +992,8 @@ async def list_docs():
 async def get_doc(doc_id: str):
     for doc in _load_document_catalog():
         if doc["id"] == doc_id:
+            if active_snapshot():
+                return dict(doc, generation_id=active_snapshot().row["generation_id"])
             return doc
     raise HTTPException(status_code=404, detail=f"Document '{doc_id}' not found")
 
@@ -1083,6 +1087,25 @@ async def recompile_doc_endpoint(
             active_snapshot().base, COMPILE_SCHEDULE_LOCK, "recompile", doc=doc_id, tasks=background_tasks)
     _schedule_compile(background_tasks, doc_id, _endpoint_runtime(request))
     return {"status": "recompiling", "doc_id": doc_id}
+
+# ─── GET / POST /api/v1/docs/{doc_id}/versions ──────────────────────────────
+
+async def get_versions(doc_id: str):
+    snap = active_snapshot()
+    if not snap or doc_id not in snap.metadata:
+        raise HTTPException(404, detail="document_missing")
+    return snap.versions(doc_id)
+
+
+async def upload_version(doc_id: str, request: Request, background_tasks: BackgroundTasks,
+                         file: UploadFile = File(...)):
+    snap = active_snapshot()
+    if not snap:
+        raise HTTPException(409, detail={"code": "v2_publish_required"})
+    return await asyncio.to_thread(publish_engine.submit, _endpoint_runtime(request), snap.base,
+                                   COMPILE_SCHEDULE_LOCK, "new_version", doc=doc_id, file=file,
+                                   name=_safe_upload_name(file.filename), tasks=background_tasks)
+
 
 # ─── POST /api/v1/upload (alias for ingest) ──────────────────────────────────
 
@@ -1366,7 +1389,7 @@ async def consistency_get(request: Request):
         snap = active_snapshot()
         if snap:
             from scripts.consistency import project_active_report
-            report = project_active_report(report, snap.base)
+            report = dict(project_active_report(report, snap.base), generation_id=snap.row["generation_id"])
         else:
             effective = await asyncio.to_thread(extract_effective_contradictions, report)
             report = dict(report, effective_contradictions=effective)
@@ -1536,11 +1559,15 @@ def create_app(
     async def recovery_gate(request: Request, call_next):
         """全局业务门禁(设计 §19):readiness != ready 时,除 health/ready 外
         一律 503 {"detail": {"code": "recovery_required"}}(单向、fail-closed)。"""
+        path = request.url.path.rstrip("/")
+        replacement = request.method == "POST" and re.fullmatch(r"/api/v1/docs/[^/]+/versions", path)
         if request.url.path in GATE_EXEMPT_PATHS:
             return await call_next(request)
         runtime = getattr(request.app.state, "runtime", None)
         if runtime is None:
             if getattr(request.app.state, "allow_unmanaged", False):
+                if replacement:
+                    return JSONResponse(status_code=409, content={"detail": {"code": "v2_publish_required"}})
                 return await call_next(request)
             logger.error(
                 "rejecting %s %s: runtime absent (lifespan not run)",
@@ -1555,7 +1582,6 @@ def create_app(
                 request.method, request.url.path, mode, reason,
             )
             return JSONResponse(status_code=503, content=RECOVERY_REQUIRED_BODY)
-        path = request.url.path.rstrip("/")
         legacy_write = (
             request.method == "POST" and (path in ("/api/v1/upload", "/api/v1/ingest")
                                            or re.fullmatch(r"/api/v1/docs/[^/]+/recompile", path))
@@ -1565,7 +1591,9 @@ def create_app(
             snap = _request_snapshot(runtime)
         except HTTPException:
             return JSONResponse(status_code=503, content=RECOVERY_REQUIRED_BODY)
-        if legacy_write and snap and snap.busy:
+        if replacement and not snap:
+            return JSONResponse(status_code=409, content={"detail": {"code": "v2_publish_required"}})
+        if (legacy_write or replacement) and snap and snap.busy:
             return JSONResponse(status_code=409, content={"detail": {"code": "knowledge_base_busy"}})
         with bind_snapshot(snap):
             if runtime.txn_dir_lock and not snap:
@@ -1597,6 +1625,8 @@ def create_app(
     app.get("/api/v1/docs")(list_docs)
     app.get("/api/v1/jobs/{job_id}")(get_job)
     app.get("/api/v1/docs/{doc_id}")(get_doc)
+    app.get("/api/v1/docs/{doc_id}/versions")(get_versions)
+    app.post("/api/v1/docs/{doc_id}/versions")(upload_version)
     app.delete("/api/v1/docs/{doc_id}")(delete_doc)
     app.post("/api/v1/docs/{doc_id}/recompile")(recompile_doc_endpoint)
     app.post("/api/v1/upload")(upload_document)

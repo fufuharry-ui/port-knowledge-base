@@ -17,6 +17,7 @@ export type DocumentCompileErrorCode =
     | 'document_processing'
     | 'compile_failed'
     | 'interrupted'
+    | 'legacy_rollback'
     | 'rollback_failed';
 
 /** 请求级拒绝的稳定机器错误码(见 409/503 detail.code) */
@@ -24,6 +25,9 @@ export type CompileRequestErrorCode =
     | 'compile_in_progress'
     | 'knowledge_base_busy'
     | 'compile_transaction_unavailable'
+    | 'invalid_ontology'
+    | 'v2_publish_required'
+    | 'legacy_app_write_disabled'
     | 'recovery_required';
 
 /** 后端编译/回滚/请求拒绝的稳定机器错误码(见 detail.code) */
@@ -43,12 +47,16 @@ const COMPILE_ERROR_MESSAGES: Record<CompileErrorCode, string> = {
     compile_failed: '编译失败，请稍后重试或联系管理员',
     interrupted: '编译任务因服务重启中断，旧版本已恢复，请重新编译',
     rollback_failed: '编译失败，旧版本恢复异常，请联系管理员',
+    legacy_rollback: '上次编译任务已回滚，当前版本保持可用，请稍后重试',
+    invalid_ontology: '本体结构校验未通过，操作已取消，现有版本保持不变',
+    v2_publish_required: '当前知识库尚未启用版本发布模式，暂不支持原件换版',
+    legacy_app_write_disabled: '旧版写入入口已停用，请通过正式接口操作',
 };
 
 /** 已知错误码映射为固定文案;未知/缺失错误码回退到通用编译失败文案 */
-export function getCompileErrorMessage(code?: string): string {
-    return COMPILE_ERROR_MESSAGES[code as CompileErrorCode]
-        ?? COMPILE_ERROR_MESSAGES.compile_failed;
+export function getCompileErrorMessage(code?: string | null): string {
+    return code && Object.prototype.hasOwnProperty.call(COMPILE_ERROR_MESSAGES, code)
+        ? COMPILE_ERROR_MESSAGES[code as CompileErrorCode] : COMPILE_ERROR_MESSAGES.compile_failed;
 }
 
 /** 结构化 API 错误:仅携带安全文案、HTTP 状态和稳定机器码 */
@@ -85,10 +93,18 @@ export function getUserFacingErrorMessage(error: unknown, fallback: string): str
 export interface DocMeta {
     id: string;
     title?: string;
-    status?: 'raw' | 'compiling' | 'compiled' | 'error' | 'deleted';
+    status?: 'raw' | 'compiling' | 'compiled' | 'error' | 'deleted' | 'legacy_raw' | 'legacy_error';
     char_count?: number;
     language?: string;
-    ingested_at?: string;
+    ingested_at?: string | null;
+    generation_id?: string;
+    doc_version_id?: string;
+    compile_id?: string | null;
+    original_present?: boolean;
+    searchable?: boolean;
+    approval_status?: string;
+    file_hash?: string;
+    latest_job?: DocJobReceipt | null;
     source_type?: string;
     abstract_short?: string;
     ontology_terms?: string[];
@@ -96,7 +112,74 @@ export interface DocMeta {
     error_code?: DocumentCompileErrorCode;
 }
 
+export interface DocJobReceipt {
+    job_id: string;
+    doc_id: string;
+    kind: 'upload' | 'recompile' | 'new_version' | 'delete';
+    state: 'PREPARED' | 'SCHEDULED' | 'RUNNING' | 'ROLLBACKING' | 'COMMITTED' | 'ROLLED_BACK';
+    base_generation_id: string;
+    generation_id: string | null;
+    target_doc_version_id: string | null;
+    target_compile_id: string | null;
+    error_code: DocumentCompileErrorCode | null;
+}
+
+export type JobStatusResponse = Omit<DocJobReceipt,
+    'doc_id' | 'kind' | 'base_generation_id' | 'target_doc_version_id' | 'target_compile_id'> & {
+    kind: DocJobReceipt['kind'] | 'bootstrap';
+    doc_id: string | null;
+    base_generation_id: string | null;
+    target_doc_version_id?: string | null;
+    target_compile_id?: string | null;
+};
+
+export function jobPending(job?: DocJobReceipt | JobStatusResponse | null) {
+    return !!job && job.state !== 'COMMITTED' && job.state !== 'ROLLED_BACK';
+}
+
+export function parseGen(value?: string | null) {
+    return value && /^G[1-9][0-9]*$/.test(value) ? Number(value.slice(1)) : NaN;
+}
+
+export interface DocVersionItem {
+    doc_version_id: string;
+    title: string;
+    source_type: string | null;
+    char_count: number | null;
+    ingested_at: string | null;
+    file_hash: string | null;
+    original_present: boolean;
+    approval_status: string;
+    first_generation_id: string;
+    compile_id: string | null;
+    is_current: boolean;
+}
+
+export interface DocVersionsResponse {
+    doc_id: string;
+    generation_id: string;
+    current_doc_version_id: string;
+    current_compile_id: string | null;
+    latest_job: DocJobReceipt | null;
+    versions: DocVersionItem[];
+}
+
+export interface UploadVersionResult {
+    status: 'processing';
+    filename: string;
+    job_id: string;
+    doc_id: string;
+    base_generation_id: string;
+    target_doc_version_id: string;
+    target_compile_id: string;
+}
+
 export interface WikiIndexData {
+    library_mode?: 'v2_active';
+    generation_id?: string;
+    write_busy?: boolean;
+    active_job?: DocJobReceipt | null;
+    recent_unpublished_jobs?: DocJobReceipt[];
     total_docs: number;
     documents: DocMeta[];
 }
@@ -114,6 +197,7 @@ export interface GraphEdge {
 }
 
 export interface GraphData {
+    generation_id?: string;
     nodes: GraphNode[];
     edges: GraphEdge[];
 }
@@ -129,6 +213,9 @@ export interface SearchResult {
 }
 
 export interface UploadResult {
+    job_id?: string | null;
+    generation_id?: string;
+    base_generation_id?: string;
     doc_id?: string;
     title?: string;
     status?: string;
@@ -221,6 +308,7 @@ export interface AuditRun {
 }
 
 export interface ConsistencyReport extends AuditRun {
+    generation_id?: string;
     status: string;
     error_code?: string;
     message?: string;
@@ -305,8 +393,8 @@ export async function fetchWikiIndex(): Promise<WikiIndexData> {
 }
 
 /** 获取全局知识图谱数据 */
-export async function fetchGraph(): Promise<GraphData> {
-    const res = await fetch(`${API_BASE}/api/v1/graph`);
+export async function fetchGraph(signal?: AbortSignal): Promise<GraphData> {
+    const res = await fetch(`${API_BASE}/api/v1/graph`, { signal });
     return handleResponse<GraphData>(res);
 }
 
@@ -340,8 +428,8 @@ export async function uploadFile(file: File): Promise<UploadResult> {
 }
 
 /** 获取单文档详情 */
-export async function fetchDocDetail(docId: string): Promise<DocMeta> {
-    const res = await fetch(`${API_BASE}/api/v1/docs/${docId}`);
+export async function fetchDocDetail(docId: string, signal?: AbortSignal): Promise<DocMeta> {
+    const res = await fetch(`${API_BASE}/api/v1/docs/${encodeURIComponent(docId)}`, { signal });
     return handleResponse<DocMeta>(res);
 }
 
@@ -364,7 +452,9 @@ export async function deleteDoc(docId: string): Promise<{ status: string; remove
 }
 
 /** 重置文档状态并触发重编译(error 文档重试,Loop #10) */
-export async function recompileDoc(docId: string): Promise<{ status: string }> {
+export async function recompileDoc(docId: string): Promise<{
+    status: string; doc_id?: string; job_id?: string; base_generation_id?: string;
+}> {
     const res = await fetch(`${API_BASE}/api/v1/docs/${docId}/recompile`, { method: 'POST' });
     return handleResponse(res);
 }
@@ -400,4 +490,19 @@ export async function triggerConsistencyCheck(options?: RetryRequest, signal?: A
     }
     const res = await fetch(`${API_BASE}/api/v1/consistency`, init);
     return handleResponse<ConsistencyReport>(res, auditMessage);
+}
+
+export async function uploadDocVersion(docId: string, file: File): Promise<UploadVersionResult> {
+    const body = new FormData();
+    body.append('file', file);
+    return handleResponse(await fetch(`${API_BASE}/api/v1/docs/${encodeURIComponent(docId)}/versions`,
+        { method: 'POST', body }));
+}
+
+export async function fetchDocVersions(docId: string, signal?: AbortSignal): Promise<DocVersionsResponse> {
+    return handleResponse(await fetch(`${API_BASE}/api/v1/docs/${encodeURIComponent(docId)}/versions`, { signal }));
+}
+
+export async function fetchJobStatus(jobId: string, signal?: AbortSignal): Promise<JobStatusResponse> {
+    return handleResponse(await fetch(`${API_BASE}/api/v1/jobs/${encodeURIComponent(jobId)}`, { signal }));
 }

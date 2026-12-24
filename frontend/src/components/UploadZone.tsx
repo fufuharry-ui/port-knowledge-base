@@ -138,11 +138,13 @@ export default function UploadZone({ onUpload }: UploadZoneProps) {
                                 )}
                                 {item.state === 'done' && !item.result?.skipped && (
                                     <p className="mt-0.5 text-[11px] text-success-ink">
-                                        已受理。
+                                        {typeof item.result?.job_id === 'string' && item.result.job_id.length > 0
+                                            ? '已受理，正在异步发布。' : '已受理。'}
                                         <Link href="/wiki" className="ml-2 inline-flex items-center gap-0.5 font-medium text-accent hover:underline">
                                             到知识库目录查看编译状态 <ArrowRight size={11} />
                                         </Link>
-                                        。若刷新目录后仍找不到该文件，请重新上传。
+                                        {item.result?.job_id ? '。发布成功后文档才会出现在目录中。'
+                                            : '。若刷新目录后仍找不到该文件，请重新上传。'}
                                     </p>
                                 )}
                                 {item.result?.skipped && (

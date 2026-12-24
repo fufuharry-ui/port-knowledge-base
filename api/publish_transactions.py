@@ -95,7 +95,7 @@ def serialize_v2_manifest(m):
 
 def _claims(job, kind, doc, gen, version, compile_id):
     paths = []
-    if kind == "upload":
+    if kind in {"upload", "new_version"}:
         paths.append(f"versions/{doc}/{version}")
     if kind != "delete":
         paths.append(f"derived/{doc}/{version}/{compile_id}")
@@ -104,7 +104,8 @@ def _claims(job, kind, doc, gen, version, compile_id):
 
 
 def _validate_extended(m):
-    require(m.kind in {"upload", "delete", "recompile"} and
+    store.verify_job_identity(m.job_id, m.kind)
+    require(m.kind in store.ACCEPTED_KINDS and
             store.number(m.base_generation_id, "G") and digest_ok(m.base_generation_sha256)
             and digest_ok(m.reservation_prev_sha256) and type(m.reservation_committed) is bool
             and m.sandbox_relpath == m.job_id + "/sandbox"
@@ -144,6 +145,7 @@ def _validate_extended(m):
 
 
 def _validate(m):
+    store.verify_job_identity(m.job_id, m.kind, legacy=not manifest_is_extended(m))
     require(type(m.schema_version) is int and m.schema_version == 2 and token(m.job_id)
             and token(m.library_id) and m.kind in store.KINDS
             and m.state in V2_ALLOWED_TRANSITIONS_BY_KIND[m.kind], "invalid_manifest")
@@ -635,7 +637,12 @@ def _legacy_rollback(base, cfg, folder, m):
 
 
 def prepare_manifest(base, kind, doc):
-    require(kind in {"upload", "recompile", "delete"} and token(doc), "invalid_operation")
+    with PUBLISH_STATE_LOCK:
+        return _prepare_manifest(base, kind, doc)
+
+
+def _prepare_manifest(base, kind, doc):
+    require(kind in store.ACCEPTED_KINDS and token(doc), "invalid_operation")
     root = base / store.PUB
     row = store.verify_static(base, strict_accepted=True)
     ledger = (root / "id_allocations.jsonl").read_bytes()
@@ -643,25 +650,38 @@ def prepare_manifest(base, kind, doc):
     res = store.reservation_bytes(root)
     history = store.history_rows(root)
     gens = [store.number(h["generation_id"], "G") for h in history]
-    compiles = []
+    seen = {h["job_id"] for h in history}
+    for area in ("accepted", "terminal"):
+        seen.update(p.stem for p in entries(base / store.RECEIPTS / area))
+    versions, compiles = [], []
     for h in history:
         docs = store.generation(root, h)["documents"]
+        if doc in docs:
+            versions.append(store.number(docs[doc]["doc_version_id"], "V"))
         if doc in docs and "compile_id" in docs[doc]:
             compiles.append(store.number(docs[doc]["compile_id"], "C"))
     for line in res.splitlines():
         entry = json.loads(line)
+        seen.add(entry["job_id"])
         gens.append(store.number(entry["generation_id"], "G"))
+        if entry["doc_id"] == doc and entry["doc_version_id"]:
+            versions.append(store.number(entry["doc_version_id"], "V"))
         if entry["doc_id"] == doc and entry["compile_id"]:
             compiles.append(store.number(entry["compile_id"], "C"))
     if kind == "upload":
         require(doc not in ids, "doc_id_reused")
     else:
         require(doc in docs and docs[doc]["status"] != "deleted", "document_missing")
-    job = secrets.token_hex(16)
+    seq = max(map(store.parsed_job_seq, seen), default=0) + 1
+    require(seq <= store.MAX_JOB_SEQ, "sequence_exhausted")
+    job = f"j{seq:012d}_{secrets.token_hex(8)}"
     gen = "G" + str(max(gens) + 1)
     version = compile_id = None
-    if kind != "delete":
-        version = "V1" if kind == "upload" else docs[doc]["doc_version_id"]
+    if kind == "upload":
+        version, compile_id = "V1", "C1"
+    elif kind != "delete":
+        version = (f"V{max(versions, default=0) + 1}" if kind == "new_version"
+                   else docs[doc]["doc_version_id"])
         compile_id = "C" + str(max(compiles, default=0) + 1)
     allocated = [doc] if kind == "upload" else []
     m = ManifestV2(job, row["library_id"], kind, "PREPARED",
@@ -867,7 +887,7 @@ def allocate(base, folder, m):
 
 
 def _forward_commit(base, m):
-    require(manifest_is_extended(m) and m.state == "COMMITTED" and m.kind != "new_version")
+    require(manifest_is_extended(m) and m.state == "COMMITTED")
     root = base / store.PUB
     row = _row(m)
     with PUBLISH_STATE_LOCK:

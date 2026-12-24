@@ -152,13 +152,16 @@ def build_generation(snapshot, folder, m, upload=None):
     index = [d for d in snapshot.index["documents"] if d["id"] != doc]
     kg = [e for e in snapshot.kg["edges"] if doc not in (e["source"], e["target"])]
     entities = [e for e in snapshot.entity["edges"] if e["doc_id"] != doc]
+    if m.kind == "new_version":
+        del objects[f"versions/{doc}/{docs[doc]['doc_version_id']}"]
     if doc in docs and docs[doc].get("compile_id"):
         old = docs[doc]
         del objects[f"derived/{doc}/{old['doc_version_id']}/{old['compile_id']}"]
     if m.kind == "delete":
         docs[doc] = dict({k:v for k,v in docs[doc].items() if k != "compile_id"}, status="deleted")
     else:
-        docs[doc] = dict(docs.get(doc, {"original_present": True}), status="compiled",
+        docs[doc] = dict(status="compiled", original_present=True if m.kind in {"upload", "new_version"}
+                         else docs[doc]["original_present"],
                          doc_version_id=m.reserved_doc_version_id, compile_id=m.reserved_compile_id)
         sandbox = store.safe_path(folder, "sandbox")
 
@@ -167,6 +170,10 @@ def build_generation(snapshot, folder, m, upload=None):
 
         require(artifact(f"raw/{doc}.meta.yaml")["status"] == "compiled")
         item = store._by_id(artifact("wiki/index.yaml")["documents"])[doc]
+        if m.kind in {"upload", "new_version"}:
+            expected = "sha256:" + store.sha(upload["original"])
+            meta = store.parse_yaml(upload["meta.yaml"])
+            require(item.get("file_hash") == meta.get("file_hash") == expected, "index_hash_mismatch")
         index.append(dict(item, **docs[doc]))
         derived = {}
         for path, kind in (("wiki", "summary"), ("meta/ontology", "ontology"),
@@ -244,6 +251,14 @@ def run_job(runtime, snapshot, folder, m, upload):
 
 
 def _upload(base, cfg, snapshot, file, name):
+    return _prepare_file(base, cfg, file, name, snapshot=snapshot)
+
+
+def _prepare_new_version(base, cfg, doc, file, name):
+    return _prepare_file(base, cfg, file, name, doc=doc)[1]
+
+
+def _prepare_file(base, cfg, file, name, *, snapshot=None, doc=None):
     before = set(entries(cfg.upload_intake_dir))
     require(not before, "pending_intake")
     try:
@@ -252,18 +267,22 @@ def _upload(base, cfg, snapshot, file, name):
         except Exception:
             raise HTTPException(503, detail={"code": "compile_transaction_unavailable"}) from None
         path = staged.staged_file
-        digest = get_file_hash(path)
-        for doc in snapshot.catalog():
-            if doc.get("file_hash") == digest:
-                return doc["id"], None
+        if snapshot is not None:
+            digest = get_file_hash(path)
+            matches = [d["id"] for d in snapshot.catalog() if d.get("file_hash") == digest]
+            if matches:
+                return min(matches), None
+            options = {"existing_doc_ids": set(read(base / store.PUB / "id_registry.yaml")["ids"])}
+        else:
+            options = {"doc_id": doc}
         try:
-            prepared = prepare_ingest(path, base_dir=base, existing_doc_ids=set(
-                read(base / store.PUB / "id_registry.yaml")["ids"]))
-        except IngestParseError:
+            prepared = prepare_ingest(path, base_dir=base, **options)
+            if not prepared.text_bytes.decode("utf8").strip():
+                raise ValueError
+        except (IngestParseError, ValueError):
             raise HTTPException(422, detail="document_processing") from None
-        if not prepared.text_bytes.strip():
-            raise HTTPException(422, detail="document_processing")
-        return prepared.doc_id, {"meta.yaml": store.encode(prepared.meta),
+        meta = dict(prepared.meta, approval_status="unreviewed")
+        return prepared.doc_id, {"meta.yaml": store.encode(meta),
                                  "raw.txt": prepared.text_bytes, "original": path.read_bytes()}
     finally:
         tx.cleanup_intake(cfg, set(entries(cfg.upload_intake_dir)) - before)
@@ -292,6 +311,8 @@ def submit(runtime, base, schedule_lock, kind, *, tasks=None, doc=None, file=Non
                                 message="文件已存在，已跳过", job_id=None, generation_id=current)
             elif doc not in snapshot.metadata:
                 raise HTTPException(404, detail="document_missing")
+            elif kind == "new_version":
+                upload = _prepare_new_version(base, cfg, doc, file, name)
             elif kind == "recompile" and doc not in snapshot.texts:
                 raise HTTPException(422, detail="missing_raw_text")
             with tx.PUBLISH_STATE_LOCK:
@@ -308,6 +329,10 @@ def submit(runtime, base, schedule_lock, kind, *, tasks=None, doc=None, file=Non
             tasks.add_task(run_job, runtime, snapshot, folder, m, upload)
             if kind == "recompile":
                 return dict(response, status="recompiling")
+            if kind == "new_version":
+                return dict(response, status="processing", filename=name,
+                            target_doc_version_id=m.reserved_doc_version_id,
+                            target_compile_id=m.reserved_compile_id)
             return dict(response, status="processing", filename=file.filename, skipped=False)
         except HTTPException:
             raise
@@ -345,6 +370,10 @@ def job_status(base, cfg, job_id):
             raise HTTPException(404)
         result = {k:row.get(k) for k in ("job_id", "kind", "doc_id", "state", "base_generation_id",
                                          "generation_id", "error_code")}
+        if (set(row) == store.ROW_KEYS_V2_EXT and row["kind"] in tx.PROCESS_KINDS
+                and row["reserved_doc_version_id"] is not None):
+            result.update(target_doc_version_id=row["reserved_doc_version_id"],
+                          target_compile_id=row["reserved_compile_id"])
         if row["state"] == "ROLLED_BACK" and set(row) == store.ROW_KEYS_V2_LEGACY:
             result["error_code"] = "legacy_rollback"
         return result

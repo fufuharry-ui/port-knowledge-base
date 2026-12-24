@@ -11,7 +11,8 @@ import { Button } from '@/components/ui/Button';
 import { Skeleton } from '@/components/ui/Skeleton';
 import { useToast } from '@/components/ui/Toast';
 import {
-    fetchWikiIndex,
+    fetchWikiIndex, fetchJobStatus, jobPending, parseGen,
+    type DocJobReceipt, type JobStatusResponse,
     deleteDoc,
     recompileDoc,
     getCompileErrorMessage,
@@ -20,6 +21,11 @@ import {
     type WikiIndexData,
 } from '@/lib/api';
 
+function pendingJobs(data: WikiIndexData) {
+    return [data.active_job, ...data.documents.map(d => d.latest_job)]
+        .filter((job): job is DocJobReceipt => !!job && jobPending(job));
+}
+
 export default function WikiPage() {
     const router = useRouter();
     const { push: pushToast } = useToast();
@@ -27,6 +33,11 @@ export default function WikiPage() {
     const [total, setTotal] = useState(0);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState<string | null>(null);
+
+    const [snapshot, setSnapshot] = useState<WikiIndexData>();
+    const [trackedJobs, setTrackedJobs] = useState<Record<string, string>>({});
+    const finished = useRef(new Set<string>());
+    const stopped = useRef(new Set<string>());
 
     // E004: 跟踪各文档上一份快照状态;首轮快照不弹 Toast(历史 error 不算新失败)
     const statusByIdRef = useRef(new Map<string, DocMeta['status']>());
@@ -52,20 +63,27 @@ export default function WikiPage() {
         }
         statusByIdRef.current = new Map(data.documents.map(doc => [doc.id, doc.status]));
         initializedRef.current = true;
+        setSnapshot(data);
+        const discovered = pendingJobs(data).filter(job => !stopped.current.has(job.job_id));
+        if (discovered.length) setTrackedJobs(prev => {
+            const next = { ...prev };
+            for (const job of discovered) next[job.job_id] = job.doc_id;
+            return next;
+        });
         setDocs(data.documents);
         setTotal(data.total_docs);
     }, [pushToast]);
 
     // 受保护的目录加载:初始加载与轮询共用;返回响应是否真正被应用
-    const loadSnapshot = useCallback(async (notify: boolean): Promise<boolean> => {
+    const loadSnapshot = useCallback(async (notify: boolean): Promise<{ applied: boolean; data?: WikiIndexData }> => {
         const requestEpoch = mutationEpochRef.current;
         const requestSequence = ++requestSequenceRef.current;
         const data = await fetchWikiIndex();
-        if (requestEpoch !== mutationEpochRef.current) return false;
-        if (requestSequence < latestAppliedSequenceRef.current) return false;
+        if (requestEpoch !== mutationEpochRef.current) return { applied: false };
+        if (requestSequence < latestAppliedSequenceRef.current) return { applied: false };
         applySnapshot(data, notify);
         latestAppliedSequenceRef.current = requestSequence;
-        return true;
+        return { applied: true, data };
     }, [applySnapshot]);
 
     useEffect(() => {
@@ -75,14 +93,49 @@ export default function WikiPage() {
     }, [loadSnapshot]);
 
     // E004: 任一文档编译中时,每 3s 条件轮询;全部进入终态自动停止;飞行中去重
-    const hasPending = docs.some(d => d.status === 'raw' || d.status === 'compiling');
+    const writeBusy = snapshot?.write_busy === true;
+    const hasPending = docs.some(d => d.status === 'raw' || d.status === 'compiling' || jobPending(d.latest_job))
+        || jobPending(snapshot?.active_job) || writeBusy || Object.keys(trackedJobs).length > 0;
     useEffect(() => {
         if (!hasPending) return;
         const timer = window.setInterval(async () => {
             if (pollInFlightRef.current) return;
             pollInFlightRef.current = true;
             try {
-                await loadSnapshot(true);
+                const stop = (id: string) => {
+                    stopped.current.add(id);
+                    setTrackedJobs(prev => {
+                        const next = { ...prev };
+                        delete next[id];
+                        return next;
+                    });
+                };
+                const terminal: JobStatusResponse[] = [];
+                for (const [id, docId] of Object.entries(trackedJobs)) {
+                    if (stopped.current.has(id)) continue;
+                    try {
+                        const job = await fetchJobStatus(id);
+                        if (job.job_id === id && job.doc_id === docId && !jobPending(job)) terminal.push(job);
+                    } catch (error) {
+                        if ((error as { status?: number })?.status === 404) stop(id);
+                    }
+                }
+                const { applied, data } = await loadSnapshot(true);
+                if (!applied || !data) return;
+                for (const job of terminal) {
+                    const success = job.state === 'COMMITTED';
+                    if (success ? !(parseGen(data.generation_id) >= parseGen(job.generation_id))
+                        : pendingJobs(data).some(j => j.job_id === job.job_id)) continue;
+                    const key = job.job_id + '/' + job.state;
+                    if (!finished.current.has(key)) {
+                        finished.current.add(key);
+                        const completed = job.kind === 'delete' ? '文档已下线'
+                            : job.kind === 'recompile' ? '重编译已完成' : '新版本已生效';
+                        pushToast(success ? completed : getCompileErrorMessage(job.error_code),
+                            success ? 'success' : 'error');
+                    }
+                    stop(job.job_id);
+                }
             } catch {
                 // 瞬时轮询失败不覆盖上一份可用目录
             } finally {
@@ -90,10 +143,11 @@ export default function WikiPage() {
             }
         }, 3000);
         return () => window.clearInterval(timer);
-    }, [hasPending, loadSnapshot]);
+    }, [hasPending, loadSnapshot, trackedJobs, pushToast]);
 
     const compiled = docs.filter(d => d.status === 'compiled').length;
-    const pendingCount = docs.filter(d => d.status === 'raw' || d.status === 'compiling').length;
+    const pendingCount = docs.filter(d => d.status === 'raw' || d.status === 'compiling'
+        || d.status === 'legacy_raw' || jobPending(d.latest_job)).length;
 
     return (
         <div className="mx-auto max-w-6xl px-6 py-10">
@@ -112,9 +166,15 @@ export default function WikiPage() {
             {hasPending && (
                 <p data-testid="compiling-hint" className="mt-3 flex items-center gap-2 text-[13px] font-medium text-warning-ink">
                     <span className="spin inline-block h-3 w-3 rounded-full border-2 border-warning border-t-transparent" />
-                    有文档编译中，每3秒自动刷新…
+                    {snapshot?.library_mode ? '正在同步发布状态，每3秒自动刷新…' : '有文档编译中，每3秒自动刷新…'}
                 </p>
             )}
+
+            {snapshot?.recent_unpublished_jobs?.map(job => (
+                <p key={job.job_id} role="status" className="mt-2 rounded-md bg-danger-soft p-3 text-sm text-danger-ink">
+                    上传未发布 · {job.doc_id} · {getCompileErrorMessage(job.error_code)}
+                </p>
+            ))}
 
             {/* 统计瓦片(替代裸文本统计;保留 doc-count testid) */}
             <div className="mt-6 grid grid-cols-2 gap-3 sm:grid-cols-3">
@@ -167,6 +227,7 @@ export default function WikiPage() {
                         <div key={doc.id} className="fade-in-up" style={{ animationDelay: `${Math.min(i, 8) * 40}ms` }}>
                             <WikiCard
                                 doc={doc}
+                                writeBusy={writeBusy || Object.keys(trackedJobs).length > 0 || jobPending(snapshot?.active_job)}
                                 onExpand={id => router.push(`/wiki/${id}`)}
                                 onDelete={async id => {
                                     try {
@@ -183,10 +244,21 @@ export default function WikiPage() {
                                 }}
                                 onRecompile={async id => {
                                     try {
-                                        await recompileDoc(id);
+                                        const response = await recompileDoc(id);
                                         // 本地变更纪元 +1 与乐观编译中写在同一同步块内(中间无 await):
                                         // 此前发出的轮询/加载响应落地时纪元不匹配,一律丢弃
                                         mutationEpochRef.current += 1;
+                                        if (response?.job_id) {
+                                            const jobId = response.job_id;
+                                            setTrackedJobs(prev => ({ ...prev, [jobId]: id }));
+                                            setDocs(current => current.map(d => d.id !== id ? d : { ...d, latest_job: {
+                                                job_id: jobId, doc_id: id, kind: 'recompile', state: 'PREPARED',
+                                                base_generation_id: response.base_generation_id ?? snapshot?.generation_id ?? '',
+                                                generation_id: null, target_compile_id: null, target_doc_version_id: d.doc_version_id ?? null,
+                                                error_code: null,
+                                            } }));
+                                            return;
+                                        }
                                         statusByIdRef.current.set(id, 'compiling');
                                         setDocs(current => current.map(doc => (
                                             doc.id === id

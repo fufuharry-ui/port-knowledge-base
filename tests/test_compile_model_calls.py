@@ -142,7 +142,18 @@ def test_background_compiles_into_requested_library_with_its_configured_models(
     monkeypatch.setattr(compile, "llm_call", reply)
     monkeypatch.setattr(relate, "llm_call", reply)
     settings = SimpleNamespace(compile_model="background-compile", relate_model="background-relate")
-    compile_then_relate(doc, project_dir, settings)
+    from api.publish_binding import PublishError
+    from test_publish_locks_and_binding import snapshot
+
+    before = snapshot(project_dir)
+    with pytest.raises(PublishError, match="^legacy_app_write_disabled$"):
+        compile_then_relate(doc, project_dir, settings)
+    assert not calls and snapshot(project_dir) == before and not sentinel.exists()
+    monkeypatch.setattr(relate, "ONTOLOGY_DIR", project_dir / "meta/ontology")
+    monkeypatch.setattr(relate, "ENTITY_RELATIONS_FILE", project_dir / "meta/ontology/entity_relations.yaml")
+    monkeypatch.setenv("COMPILE_MODEL", "different-compile-model")
+    assert compile.compile_doc(doc, mock_llm_client, settings.compile_model, settings.compile_model,
+                               relate_model=settings.relate_model)
     assert yaml.safe_load(meta.read_text(encoding="utf-8"))["status"] == "compiled"
     assert calls == [
         ("background-compile", compile.SUMMARY_SYSTEM), ("background-compile", compile.ONTOLOGY_SYSTEM),

@@ -209,7 +209,7 @@ class IngestParseError(Exception):
 
 
 def prepare_ingest(staged_source: Path, *, base_dir: Path | None = None,
-                   existing_doc_ids: set[str] | None = None) -> PreparedIngest:
+                   existing_doc_ids: set[str] | None = None, doc_id: str | None = None) -> PreparedIngest:
     """纯准备：解析暂存文件、计算哈希/语言/字符数、分配 doc_id、构建候选 meta。
 
     不写 originals/、raw/、wiki/ 或 meta/ 任何业务目录；不更新索引、本体、
@@ -223,7 +223,10 @@ def prepare_ingest(staged_source: Path, *, base_dir: Path | None = None,
     raw_dir, _ = _resolve_business_dirs(base_dir)
 
     file_hash = get_file_hash(staged_source)
-    if existing_doc_ids is None:
+    if doc_id is not None:
+        if existing_doc_ids is not None:
+            raise ValueError("doc_id and existing_doc_ids are mutually exclusive")
+    elif existing_doc_ids is None:
         # CLI 路径：保持旧的目录扫描行为
         doc_id = generate_doc_id(raw_dir)
     else:

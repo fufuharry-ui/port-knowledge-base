@@ -119,7 +119,7 @@ def _validate_extended(m):
     a, r = m.allocation_committed, m.reservation_committed
     rollback = m.state in {"ROLLBACKING", "ROLLED_BACK"}
     if rollback:
-        require(m.error_code in store.PUBLIC_CODES and (not r or a) and
+        require(store.public_error_allowed(m.kind, m.error_code) and (not r or a) and
                 (a == r or m.kind == "upload"), "invalid_rollback")
     else:
         require(a == r == (m.state != "PREPARED") and m.error_code is None, "invalid_flags")
@@ -1084,7 +1084,8 @@ def _rollback(base, cfg, folder, m, code="interrupted"):
     if m.state != "ROLLBACKING":
         m = transition(folder, m, "ROLLBACKING", rollback_mode=finished.rollback_mode,
                        allocation_committed=point != "A", reservation_committed=point == "C",
-                       error_code=v1.public_doc_error_code(code))
+                       error_code=(code if m.kind in PROCESS_KINDS and code == "invalid_ontology"
+                                   else v1.public_doc_error_code(code)))
     if behind is not None:
         require(point == "B" and m.kind == "upload")
         root = base / store.PUB

@@ -96,12 +96,15 @@ async def trigger_relate(doc_id: str, settings: Settings = Depends(get_settings)
 
 # ─── GET /api/v1/ontology ─────────────────────────────────────────────────────
 
-@router.get("/ontology", response_model=OntologyResponse)
+@router.get("/ontology")
 async def get_ontology(settings: Settings = Depends(get_settings)):
     """返回全局本体树"""
     snap = verify_app_library_state(settings.base_dir)
     if snap:
-        return checked_response(settings, snap, snap.ontology)
+        return checked_response(settings, snap, {
+            **snap.ontology, "last_updated": snap.ontology.get("last_updated"),
+            "generation_id": snap.row["generation_id"],
+        })
     data = _load_yaml(settings.global_ontology_file, {"ontology_tree": [], "total_nodes": 0})
     return checked_response(settings, snap, OntologyResponse(
         ontology_tree=data.get("ontology_tree", []),

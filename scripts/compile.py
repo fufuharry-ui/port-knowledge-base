@@ -69,7 +69,8 @@ def _load_env():
             if "=" in line and not line.startswith("#"):
                 k, v = line.split("=", 1)
                 if k.strip() in {"OPENAI_API_KEY", "OPENAI_BASE_URL", "COMPILE_MODEL",
-                                  "RELATE_MODEL", "ONTOLOGY_MODEL"}:
+                                  "RELATE_MODEL", "ONTOLOGY_MODEL", "COMPILE_ENABLE_THINKING",
+                                  "RELATE_ENABLE_THINKING"}:
                     os.environ.setdefault(k.strip(), v.strip())
 
 def get_llm_client():
@@ -95,6 +96,7 @@ def get_llm_client():
 def llm_call(client, model: str, system: str, user: str,
              retries: int = 3) -> dict:
     """调用 LLM 并解析 JSON 响应，内置重试逻辑"""
+    thinking = os.environ.get("COMPILE_ENABLE_THINKING", "false").strip().lower() == "true"
     for attempt in range(retries):
         try:
             resp = client.chat.completions.create(
@@ -105,6 +107,7 @@ def llm_call(client, model: str, system: str, user: str,
                     {"role": "user", "content": user},
                 ],
                 temperature=0.2,
+                extra_body={"enable_thinking": thinking},
             )
             return json.loads(resp.choices[0].message.content)
         except Exception as e:
@@ -180,13 +183,157 @@ ONTOLOGY_SCHEMA = """{
 }"""
 
 
+V2_ONTOLOGY_SCHEMA = """{
+  "ontology_nodes": [
+    {
+      "term": "专业术语",
+      "parent": "直接父类（若为顶级分类可填 null）",
+      "grandparent": "祖父类（可选，若父类已存在于本体树则不需要）",
+      "definition": "在本文档上下文中的定义（50字以内）",
+      "is_new_node": true
+    }
+  ]
+}"""
+
+
+class OntologyValidationError(ValueError):
+    pass
+
+
+def _parse_v2_opt_label(value):
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise OntologyValidationError("invalid_ontology")
+    label = value.strip()
+    return None if label.lower() in ("", "none", "null") else label
+
+
+def _load_existing_ontology_nodes():
+    data = _load_yaml(GLOBAL_ONTOLOGY_FILE, {})
+    nodes = {}
+    stack = [(row, None) for row in data.get("ontology_tree", [])]
+    while stack:
+        row, container = stack.pop()
+        term = row["term"]
+        if term in nodes:
+            raise OntologyValidationError("invalid_ontology")
+        nodes[term] = {"parent": row.get("parent", container), "definition": row.get("definition", "")}
+        stack.extend((child, term) for child in row.get("children", []))
+    return nodes
+
+
+def _load_prev_self_ontology_nodes():
+    return _load_yaml(ONTOLOGY_DIR / "_prev_self.yaml", {}).get("nodes", {})
+
+
+def _normalize_v2_ontology_nodes(result, existing_nodes, prev_self_nodes=None) -> tuple[list[dict], list[str]]:
+    """Resolve document conflicts before aligning references to other owners."""
+    if not isinstance(result, dict) or not isinstance(result.get("ontology_nodes"), list):
+        raise OntologyValidationError("invalid_ontology")
+
+    # 1A. Merge only compatible assertions from this extraction.
+    raw_by_term = {}
+    for raw in result["ontology_nodes"]:
+        if not isinstance(raw, dict) or raw.get("children", []) != []:
+            raise OntologyValidationError("invalid_ontology")
+        term = raw.get("term")
+        definition = raw.get("definition")
+        if definition is None:
+            definition = ""
+        if not isinstance(term, str) or not term.strip() or not isinstance(definition, str):
+            raise OntologyValidationError("invalid_ontology")
+        term = term.strip()
+        parent = _parse_v2_opt_label(raw.get("parent"))
+        grand = _parse_v2_opt_label(raw.get("grandparent"))
+        if parent == term:
+            parent = grand = None
+        if grand in {term, parent}:
+            grand = None
+        old = raw_by_term.get(term)
+        if old:
+            if (old["parent"] != parent
+                    or definition and old["definition"] and definition != old["definition"]
+                    or grand and old["grandparent"] and grand != old["grandparent"]):
+                raise OntologyValidationError("invalid_ontology")
+            definition = definition or old["definition"]
+            grand = grand or old["grandparent"]
+        raw_by_term[term] = dict(parent=parent, definition=definition, grandparent=grand)
+
+    # 1B. An existing definition stays attributed to its owners. Only a
+    # matching previous co-owner can assert the same non-empty definition.
+    explicit_terms = sorted(raw_by_term)
+    prev_self = prev_self_nodes or {}
+    nodes_by_term, grandparent_hints = {}, {}
+    for term in explicit_terms:
+        entry = raw_by_term[term]
+        parent, grand, definition = entry["parent"], entry["grandparent"], entry["definition"]
+        if term in existing_nodes:
+            existing = existing_nodes[term]
+            parent, grand = existing["parent"], None
+            prev = prev_self.get(term)
+            if existing["definition"] and not (
+                prev and prev["parent"] == parent and prev["definition"] == existing["definition"] == definition
+            ):
+                definition = ""
+        elif parent in existing_nodes:
+            grand = None
+        nodes_by_term[term] = dict(term=term, parent=parent, definition=definition)
+        if parent is not None and parent not in existing_nodes and grand is not None:
+            grandparent_hints.setdefault(parent, set()).add(grand)
+
+    # 2. Materialize missing ancestors only up to the external boundary.
+    pending_grandparents = {parent: min(hints) for parent, hints in grandparent_hints.items()}
+    pending = [row["parent"] for row in nodes_by_term.values()]
+    while pending:
+        parent = pending.pop()
+        if parent is None or parent in existing_nodes or parent in nodes_by_term:
+            continue
+        grand = pending_grandparents.get(parent)
+        nodes_by_term[parent] = dict(term=parent, parent=grand, definition="")
+        pending.append(grand)
+
+    # 3. Each node has at most one outgoing edge. Cut the least term of each cycle.
+    done = set()
+    for term in sorted(nodes_by_term):
+        path, positions = [], {}
+        while term is not None and term not in existing_nodes and term not in done:
+            if term in positions:
+                pivot = min(path[positions[term]:])
+                nodes_by_term[pivot]["parent"] = None
+                break
+            positions[term] = len(path)
+            path.append(term)
+            term = nodes_by_term[term]["parent"]
+        done.update(path)
+
+    # 4. Memoize depths iteratively, including very long model-generated paths.
+    depths = {}
+    for term in nodes_by_term:
+        path = []
+        while term not in depths:
+            path.append(term)
+            term = nodes_by_term[term]["parent"]
+            if term is None or term in existing_nodes:
+                break
+        depth = -1 if term is None or term in existing_nodes else depths[term]
+        for name in reversed(path):
+            depth += 1
+            depths[name] = depth
+    order = sorted(nodes_by_term, key=lambda name: (depths[name], name))
+    return [nodes_by_term[name] for name in order], explicit_terms
+
+
 @guard_writer
 def compile_ontology(client, doc_id: str, text: str,
                      summary: dict, model: str) -> dict:
     print(f"  [Step B] 抽取本体关键词 (模型: {model})...")
 
     # 读取现有全局本体（简化版，只取 term 列表）
-    existing_terms = _get_existing_terms()
+    v2 = "pkb_v2" in sys._xoptions
+    existing = _load_existing_ontology_nodes() if v2 else {}
+    existing_terms = sorted(existing) if v2 else _get_existing_terms()
+    schema = V2_ONTOLOGY_SCHEMA if v2 else ONTOLOGY_SCHEMA
     ontology_hint = "现有本体术语（优先归类）: " + ", ".join(existing_terms[:50])
 
     # 使用摘要+关键词作为输入（节省 token）
@@ -197,12 +344,21 @@ def compile_ontology(client, doc_id: str, text: str,
 
     user_prompt = (
         f"{ontology_hint}\n\n{doc_context}\n\n"
-        f"JSON Schema:\n{ONTOLOGY_SCHEMA}"
+        f"JSON Schema:\n{schema}"
     )
     result = llm_call(client, model, ONTOLOGY_SYSTEM, user_prompt)
 
     # 写入 meta/ontology/
     ONTOLOGY_DIR.mkdir(parents=True, exist_ok=True)
+    if v2:
+        nodes, explicit_terms = _normalize_v2_ontology_nodes(result, existing, _load_prev_self_ontology_nodes())
+        file_payload = {"doc_id": doc_id, "extracted_at": datetime.now(TZ_CST).isoformat(),
+                        "ontology_nodes": nodes}
+        with (ONTOLOGY_DIR / f"{doc_id}.ontology.yaml").open("w", encoding="utf-8") as f:
+            yaml.safe_dump(file_payload, f, allow_unicode=True, sort_keys=False)
+        _update_global_ontology(nodes)
+        return {**file_payload, "_explicit_terms": explicit_terms}
+
     ontology_data = {
         "doc_id": doc_id,
         "extracted_at": datetime.now(TZ_CST).isoformat(),
@@ -270,7 +426,10 @@ def update_index(doc_id: str, meta: dict, summary: dict, ontology: dict):
 
     abstract = summary.get("abstract", "")
     abstract_short = abstract[:100] + ("..." if len(abstract) > 100 else "")
-    ontology_terms = [n["term"] for n in ontology.get("ontology_nodes", [])]
+    if "pkb_v2" in sys._xoptions and "_explicit_terms" in ontology:
+        ontology_terms = list(ontology["_explicit_terms"])
+    else:
+        ontology_terms = [n["term"] for n in ontology.get("ontology_nodes", [])]
 
     index["documents"].append({
         "id": doc_id,
@@ -299,13 +458,17 @@ def _load_yaml(path: Path, default) -> dict:
 
 
 @guard_writer
-def _update_meta_status(doc_id: str, status: str, error: str = ""):
+def _update_meta_status(doc_id: str, status: str, error: str = "", *, error_code=None):
     meta_path = RAW_DIR / f"{doc_id}.meta.yaml"
     if meta_path.exists():
         with open(meta_path, "r", encoding="utf-8") as f:
             meta = yaml.safe_load(f) or {}
         meta["status"] = status
         meta["error_message"] = error
+        if error_code is None:
+            meta.pop("error_code", None)
+        else:
+            meta["error_code"] = error_code
         with open(meta_path, "w", encoding="utf-8") as f:
             yaml.dump(meta, f, allow_unicode=True, sort_keys=False)
 
@@ -373,7 +536,10 @@ def compile_doc(doc_id: str, client, compile_model: str,
     except Exception as e:
         diagnostic = "insufficient_quota" if is_quota_error(e) else str(e)
         print(f"[ERROR] {doc_id} 编译失败: {diagnostic}")
-        _update_meta_status(doc_id, "error", diagnostic)
+        if "pkb_v2" in sys._xoptions and isinstance(e, OntologyValidationError):
+            _update_meta_status(doc_id, "error", diagnostic, error_code="invalid_ontology")
+        else:
+            _update_meta_status(doc_id, "error", diagnostic)
         return False
 
 

@@ -18,6 +18,7 @@ export type DocumentCompileErrorCode =
     | 'compile_failed'
     | 'interrupted'
     | 'legacy_rollback'
+    | 'invalid_ontology'
     | 'rollback_failed';
 
 /** 请求级拒绝的稳定机器错误码(见 409/503 detail.code) */
@@ -236,7 +237,8 @@ export interface OntologyNode {
 export interface OntologyData {
     ontology_tree: OntologyNode[];
     total_nodes: number;
-    last_updated?: string;
+    last_updated?: string | null;
+    generation_id?: string;
 }
 
 export interface EntityGraphData {

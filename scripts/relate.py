@@ -52,7 +52,7 @@ def _load_env():
             if "=" in line and not line.startswith("#"):
                 k, v = line.split("=", 1)
                 if k.strip() in {"OPENAI_API_KEY", "OPENAI_BASE_URL", "COMPILE_MODEL",
-                                  "RELATE_MODEL", "ONTOLOGY_MODEL"}:
+                                  "RELATE_MODEL", "ONTOLOGY_MODEL", "RELATE_ENABLE_THINKING"}:
                     os.environ.setdefault(k.strip(), v.strip())
 
 
@@ -67,6 +67,7 @@ def get_llm_client():
 
 
 def llm_call(client, model, system, user, retries=3):
+    thinking = os.environ.get("RELATE_ENABLE_THINKING", "false").strip().lower() == "true"
     for attempt in range(retries):
         try:
             resp = client.chat.completions.create(
@@ -75,6 +76,7 @@ def llm_call(client, model, system, user, retries=3):
                 messages=[{"role": "system", "content": system},
                            {"role": "user", "content": user}],
                 temperature=0.1,
+                extra_body={"enable_thinking": thinking},
             )
             return json.loads(resp.choices[0].message.content)
         except Exception as e:

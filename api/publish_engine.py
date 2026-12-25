@@ -23,6 +23,12 @@ from api.runtime_guard import load_compile_runtime_config, redirected
 from scripts.ingest import prepare_ingest, IngestParseError, get_file_hash
 
 
+_ONTOLOGY_ERRORS = frozenset({
+    "invalid_ontology", "conflicting_term", "dangling_parent", "ontology_cycle",
+    "grandparent_conflict", "ontology_duplicate", "ontology_unreachable",
+})
+
+
 class ProcessUnconfirmed(PublishError):
     pass
 
@@ -55,7 +61,7 @@ def _abort_handle(popen, base, doc):
 
 def spawn_v2_compile_process(base, cfg, m):
     env = {k:v for k,v in os.environ.items() if not k.upper().startswith(
-        ("COMPILE_", "PKB_", "PYTHON")) or k == "COMPILE_MODEL"}
+        ("COMPILE_", "PKB_", "PYTHON")) or k in {"COMPILE_MODEL", "COMPILE_ENABLE_THINKING"}}
     env.update(PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1", COMPILE_TRANSACTION_DIR=str(cfg.transaction_dir),
                PKB_V2_JOB=m.job_id, PKB_V2_SANDBOX=str(cfg.transaction_dir / m.sandbox_relpath))
     flags = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW} if (
@@ -117,14 +123,47 @@ def materialize(folder, snapshot, m, upload):
         files = upload
     else:
         files = {"raw.txt": snapshot.texts[doc].encode(), "meta.yaml": store.encode(snapshot.metadata[doc])}
+    meta = store.parse_yaml(files["meta.yaml"])
+    meta.pop("error_code", None)
+    meta.pop("error_message", None)
+    sandbox_ontology = snapshot.ontology
+    if m.kind in {"recompile", "new_version"}:
+        root = snapshot.base / store.PUB
+        other_docs = {k: v for k, v in snapshot.documents.items() if k != doc}
+        sandbox_ontology = store.rebuild_active_ontology(
+            root, snapshot.row["seed_sha256"], other_docs, snapshot.ontology)
+        old = snapshot.documents.get(doc)
+        if old and old["status"] == "compiled" and old.get("compile_id"):
+            path = f"derived/{doc}/{old['doc_version_id']}/{old['compile_id']}/ontology.yaml"
+            previous = read(store.safe_path(root, path))
+            require(previous.get("doc_id") == doc, "invalid_ontology")
+            nodes = {}
+            for _, term, parent, definition in store._walk_ontology(
+                    previous.get("ontology_nodes"), allow_legacy_compat=True):
+                store._merge_ontology_term(nodes, term, parent, definition)
+            for value in nodes.values():
+                del value["term"]
+            fs.durable_write_bytes(store.safe_path(sandbox, "meta/ontology/_prev_self.yaml"),
+                                   store.encode({"nodes": nodes}), no_overwrite=True)
     for name, payload in {
-        f"raw/{doc}.txt": files["raw.txt"], f"raw/{doc}.meta.yaml": files["meta.yaml"],
+        f"raw/{doc}.txt": files["raw.txt"], f"raw/{doc}.meta.yaml": store.encode(meta),
         "wiki/index.yaml": store.encode(snapshot.index),
-        "meta/ontology/global_ontology.yaml": store.encode(snapshot.ontology),
+        "meta/ontology/global_ontology.yaml": store.encode(sandbox_ontology),
         "meta/relations/knowledge_graph.yaml": store.encode({"edges": []}),
         "meta/ontology/entity_relations.yaml": store.encode({"edges": []}),
     }.items():
         fs.durable_write_bytes(store.safe_path(sandbox, name), payload, no_overwrite=True)
+
+
+def _ontology_failure_marker(folder, doc):
+    try:
+        path = store.safe_path(folder, f"sandbox/raw/{doc}.meta.yaml")
+        if not path.is_file() or path.stat().st_nlink != 1:
+            return False
+        meta = read(path)
+        return meta.get("status") == "error" and meta.get("error_code") == "invalid_ontology"
+    except (OSError, PublishError, ValueError):
+        return False
 
 
 def _compile(base, cfg, folder, m):
@@ -135,8 +174,12 @@ def _compile(base, cfg, folder, m):
             m = tx.transition(folder, m, "RUNNING", process=asdict(worker.identity))
         popen.stdin.write(b"1")
         popen.stdin.close()
-        require(popen.wait(timeout=cfg.timeout_seconds) == 0, "compile_failed")
+        exit_code = popen.wait(timeout=cfg.timeout_seconds)
         tx._scan_strict_v2_survivors(base, m.doc_id)
+        if exit_code:
+            if _ontology_failure_marker(folder, m.doc_id):
+                raise PublishError("invalid_ontology")
+            raise PublishError("compile_failed")
     except Exception:
         if popen.poll() is None:
             _abort_handle(popen, base, m.doc_id)
@@ -179,9 +222,9 @@ def build_generation(snapshot, folder, m, upload=None):
         for path, kind in (("wiki", "summary"), ("meta/ontology", "ontology"),
                            ("meta/relations", "relations")):
             output = artifact(f"{path}/{doc}.{kind}.yaml")
-            require(output["doc_id"] == doc)
             if kind == "summary":
-                require(isinstance(output["abstract"], str))
+                store._validate_summary_searchable_fields(output)
+            require(output["doc_id"] == doc)
             if kind == "relations":
                 require(isinstance(output["relations"], list))
             derived[kind + ".yaml"] = store.encode(output)
@@ -195,7 +238,8 @@ def build_generation(snapshot, folder, m, upload=None):
         kg.extend(store.normalize_edges(new_kg, docs, False, fresh=True))
         entities.extend(store.normalize_edges(new_ent, docs, True, fresh=True))
     seed = snapshot.row["seed_sha256"]
-    tree = store.rebuild_active_ontology(root, seed, docs, snapshot.ontology)
+    tree = store.rebuild_active_ontology(root, seed, docs, snapshot.ontology, strict_docs={doc})
+    store._validate_index_searchable_fields({"documents": index})
     files = {"index.yaml": store.encode({"documents": index}), "global_ontology.yaml": store.encode(tree),
              "knowledge_graph.yaml": store.encode({"edges": kg}),
              "entity_relations.yaml": store.encode({"edges": entities})}
@@ -234,6 +278,8 @@ def _fail(runtime, base, folder, error):
                 tx._forward_commit(base, m)
             elif m.state != "ROLLED_BACK":
                 code = "timeout" if isinstance(error, subprocess.TimeoutExpired) else "compile_failed"
+                if m.kind in tx.PROCESS_KINDS and isinstance(error, PublishError) and str(error) in _ONTOLOGY_ERRORS:
+                    code = "invalid_ontology"
                 m = tx._rollback(base, cfg, folder, m, code)
             tx._settle(base, cfg.transaction_dir, folder, m)
     except Exception:
@@ -340,10 +386,7 @@ def submit(runtime, base, schedule_lock, kind, *, tasks=None, doc=None, file=Non
             _fail(runtime, base, folder, exc)
             if runtime.readiness.snapshot()[0] != "ready":
                 raise HTTPException(503, detail={"code": "recovery_required"}) from None
-            if kind == "delete" and isinstance(exc, PublishError) and str(exc) in {
-                "invalid_ontology", "conflicting_term", "dangling_parent", "ontology_cycle",
-                "grandparent_conflict",
-            }:
+            if isinstance(exc, PublishError) and str(exc) in _ONTOLOGY_ERRORS:
                 raise HTTPException(422, detail={"code": "invalid_ontology"}) from None
             raise HTTPException(503, detail={"code": "compile_transaction_unavailable"}) from None
         finally:

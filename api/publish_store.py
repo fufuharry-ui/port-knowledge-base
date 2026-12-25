@@ -6,17 +6,20 @@ from hashlib import sha256
 import json
 import math
 import re
+import stat
 from api.compile_transactions import PUBLIC_DOC_ERROR_CODES
 from pathlib import Path, PureWindowsPath, PurePosixPath
 import shutil
 
 import yaml
 
-from api import durable_fs as fs
+from api import compile_transactions as v1, durable_fs as fs
 from api.publish_binding import (
     PublishError, digest_ok, entries, local_binding, parse_yaml, present, read, require, token,
+    CLEANUP_INTENT, INTENT, STAGING_INTENT, classify_v2_evidence, evaluate_library_mode,
+    validate_v2_transaction_dir,
 )
-from api.runtime_guard import redirected
+from api.runtime_guard import load_compile_runtime_config, redirected
 from scripts.consistency import (
     _doc_evidence, _digest, _graph as validate_graph, _pair_key, find_contradiction_candidates,
 )
@@ -390,7 +393,8 @@ ROW_KEYS_V2_LEGACY = frozenset(ROW_KEYS)
 ROW_KEYS_V2_EXT = ROW_KEYS_V2_LEGACY | {
     "doc_id", "base_generation_id", "base_generation_sha256", "reserved_generation_id",
     "reserved_doc_version_id", "reserved_compile_id", "reservation_watermark", "error_code"}
-PUBLIC_CODES = PUBLIC_DOC_ERROR_CODES | {"legacy_rollback"}
+PROCESS_KINDS = frozenset({"upload", "recompile", "new_version"})
+PUBLIC_CODES = PUBLIC_DOC_ERROR_CODES | {"legacy_rollback", "invalid_ontology"}
 RESERVATIONS = "id_reservations.jsonl"
 
 
@@ -562,6 +566,11 @@ def _verify_registry(root, ledger):
     return ids["ids"]
 
 
+def public_error_allowed(kind, error_code):
+    return (isinstance(error_code, str) and error_code in PUBLIC_CODES
+            and (error_code != "invalid_ontology" or kind in PROCESS_KINDS))
+
+
 def check_row(row, library, ledger):
     if isinstance(row, dict):
         verify_job_identity(row.get("job_id"), row.get("kind"), legacy=set(row) == ROW_KEYS_V2_LEGACY)
@@ -584,7 +593,7 @@ def check_row(row, library, ledger):
         if row["state"] == "COMMITTED":
             require(row["error_code"] is None and row["generation_id"] == row["reserved_generation_id"])
         else:
-            require(row["error_code"] in PUBLIC_CODES, "private_error")
+            require(public_error_allowed(row["kind"], row["error_code"]), "private_error")
     else:
         require(row["kind"] == "bootstrap" and row["generation_id"] == "G1"
                 or row["state"] == "ROLLED_BACK", "legacy_commit")
@@ -905,41 +914,68 @@ def project_conflicts(base, effective):
     return result
 
 
-def rebuild_active_ontology(root, seed_hash, docs, previous):
-    """Only seed and active immutable extracts own definitions. Prior paths supply structure."""
-    seed = read(safe_path(root, f"seeds/{seed_hash}.yaml"))
-    parents = {}
-    stack = list(previous["ontology_tree"])
-    while stack:
-        node = stack.pop()
-        parents[node["term"]] = node["parent"]
-        stack.extend(node["children"])
-    terms, required, provenance = {}, {}, {}
-    sources = [("seed", seed["ontology_tree"])]
-    for doc, d in docs.items():
-        if d["status"] == "compiled":
-            rel = f"derived/{doc}/{d['doc_version_id']}/{d['compile_id']}/ontology.yaml"
-            extract = read(safe_path(root, rel))
-            require(extract["doc_id"] == doc and isinstance(extract["ontology_nodes"], list))
-            sources.append(("derived", extract["ontology_nodes"]))
+_LEGACY_EMPTY_CHILDREN_TYPES = (dict, str, set, bytes, tuple, frozenset, bytearray)
+
+
+def _parse_ontology_node(node, container, *, err_code="invalid_ontology",
+                         allow_none_definition=False, allow_legacy_compat=False):
+    require(isinstance(node, dict), err_code)
+    term = node.get("term")
+    raw_parent = node.get("parent", container)
+    definition = node.get("definition", "")
+    raw_children = node.get("children", [])
+    parent_ok = raw_parent is None or isinstance(raw_parent, str) or (allow_legacy_compat and not raw_parent)
+    children_ok = isinstance(raw_children, list) or (
+        allow_legacy_compat and isinstance(raw_children, _LEGACY_EMPTY_CHILDREN_TYPES)
+        and len(raw_children) == 0)
+    if definition is None and allow_none_definition:
+        definition = ""
+    require(isinstance(term, str) and term.strip() and parent_ok and children_ok
+            and isinstance(definition, str), err_code)
+    parent = raw_parent or None
+    require(container is None or parent == container, err_code)
+    return term, parent, definition, raw_children or []
+
+
+def _walk_ontology(rows, *, err_code="invalid_ontology", **options):
+    require(isinstance(rows, list), err_code)
     seen = set()
-    for source_kind, rows in sources:
-        stack = [(row, None) for row in rows]
-        while stack:
-            node, container = stack.pop()
-            require(isinstance(node, dict) and id(node) not in seen, "invalid_ontology")
-            seen.add(id(node))
-            term = node["term"]
-            parent = node.get("parent", container) or None
-            require(not container or container == parent, "conflicting_term")
-            value = dict(term=term, parent=parent, definition=node.get("definition", ""))
-            require(terms.setdefault(term, value) == value, "conflicting_term")
-            provenance.setdefault(term, set()).add(source_kind)
+    stack = [(row, None) for row in rows]
+    while stack:
+        row, container = stack.pop()
+        require(id(row) not in seen, err_code)
+        seen.add(id(row))
+        term, parent, definition, children = _parse_ontology_node(
+            row, container, err_code=err_code, **options)
+        yield row, term, parent, definition
+        stack.extend((child, term) for child in children)
+
+
+def _merge_ontology_term(terms, term, parent, definition):
+    old = terms.get(term)
+    if old is not None:
+        require(old["parent"] == parent and (not definition or not old["definition"]
+                or old["definition"] == definition), "conflicting_term")
+        definition = definition or old["definition"]
+    terms[term] = dict(term=term, parent=parent, definition=definition)
+
+
+def _rebuild_ontology_from_sources(seed_tree, doc_extracts, previous_tree, *, strict_sources=None):
+    """Immutable sources own definitions. The previous generation supplies only paths."""
+    parents = {}
+    for _, name, parent, _ in _walk_ontology(previous_tree.get("ontology_tree"), allow_legacy_compat=True):
+        require(parents.setdefault(name, parent) == parent, "conflicting_term")
+    strict_sources = strict_sources or set()
+    terms, required, provenance = {}, {}, set()
+    for source, rows in [("seed", seed_tree.get("ontology_tree")), *doc_extracts]:
+        for node, term, parent, definition in _walk_ontology(
+                rows, allow_legacy_compat=source not in strict_sources):
+            _merge_ontology_term(terms, term, parent, definition)
+            provenance.add(term)
             grand = node.get("grandparent")
             if grand is not None:
                 require(parent and isinstance(grand, str) and grand.strip()
                         and required.setdefault(parent, grand) == grand, "grandparent_conflict")
-            stack.extend((child, term) for child in node.get("children", []))
     pending = [value["parent"] for value in terms.values()]
     while pending:
         name = pending.pop()
@@ -947,9 +983,266 @@ def rebuild_active_ontology(root, seed_hash, docs, previous):
             continue
         require(name in parents or name in required, "dangling_parent")
         parent = parents.get(name, required.get(name))
-        provenance[name] = {"structure"}
+        provenance.add(name)
         terms[name] = dict(term=name, parent=parent, definition="")
         pending.append(parent)
     for term, grand in required.items():
         require(terms[term]["parent"] == grand, "grandparent_conflict")
     return ontology_tree({"ontology_tree": []}, [list(terms.values())])
+
+
+def rebuild_active_ontology(root, seed_hash, docs, previous, *, strict_docs=None):
+    seed = read(safe_path(root, f"seeds/{seed_hash}.yaml"))
+    sources = []
+    for doc, d in docs.items():
+        if d["status"] == "compiled":
+            rel = f"derived/{doc}/{d['doc_version_id']}/{d['compile_id']}/ontology.yaml"
+            extract = read(safe_path(root, rel))
+            require(extract.get("doc_id") == doc and isinstance(extract.get("ontology_nodes"), list),
+                    "invalid_ontology")
+            sources.append((doc, extract["ontology_nodes"]))
+    return _rebuild_ontology_from_sources(seed, sources, previous, strict_sources=strict_docs)
+
+
+def _validate_index_searchable_fields(index: dict):
+    require(isinstance(index, dict) and isinstance(index.get("documents", []), list), "invalid_index")
+    for d in index.get("documents", []):
+        require(isinstance(d, dict), "invalid_index")
+        terms = d.get("ontology_terms", [])
+        require(isinstance(terms, list) and all(isinstance(t, str) for t in terms)
+                and all(isinstance(d.get(k, ""), str) for k in ("abstract_short", "text"))
+                and all(d.get(k) is None or isinstance(d[k], str) for k in ("abstract", "title")),
+                "invalid_index")
+
+
+def _validate_summary_searchable_fields(summary: dict):
+    require(isinstance(summary, dict) and isinstance(summary.get("abstract"), str), "invalid_summary")
+    sections = summary.get("sections")
+    if sections is not None:
+        require(isinstance(sections, list), "invalid_summary")
+        for section in sections:
+            require(isinstance(section, dict) and isinstance(section.get("title"), str)
+                    and (section.get("page_range") is None or isinstance(section["page_range"], str)),
+                    "invalid_summary")
+
+
+def _check_base_and_ancestors(base):
+    base = Path(base).absolute()
+    for path in (*reversed(base.parents), base):
+        require(not redirected(path), "redirected_legacy_path")
+        require(path.is_dir(), "invalid_base_dir")
+
+
+def audit_v2_ontology_history(base: Path) -> dict:
+    """Read only. Never run recovery, acquire locks or probe the transaction directory."""
+    from api.publish_reader import PublishedSnapshotReader
+
+    _check_base_and_ancestors(base)
+    cfg = load_compile_runtime_config(base)
+    validate_v2_transaction_dir(base, cfg.transaction_dir)
+    ev = classify_v2_evidence(base, cfg)
+    require(ev.mode == "v2_active", "not_v2_active")
+    require(not ev.folders and not ev.staging and not ev.probes and ev.cleanup is None
+            and not entries(cfg.upload_intake_dir), "pending_recovery")
+    verify_static(base, strict_accepted=True)
+    snap = PublishedSnapshotReader(base, cfg).load()
+    root = base / PUB
+    rebuilt = rebuild_active_ontology(root, snap.row["seed_sha256"], snap.documents, snap.ontology)
+    require(rebuilt == snap.ontology, "ontology_mismatch")
+    _validate_index_searchable_fields(snap.index)
+    for summary in snap.summaries.values():
+        _validate_summary_searchable_fields(summary)
+
+    # Count each immutable artifact once even if carried across many generations.
+    artifacts = {}
+    for entry in history_rows(root):
+        artifacts[f"seeds/{entry['seed_sha256']}.yaml"] = "ontology_tree"
+        for name in generation(root, entry)["objects"]:
+            if name.startswith("derived/"):
+                artifacts[name + "/ontology.yaml"] = "ontology_nodes"
+    report = dict(status="ok", generation_id=snap.row["generation_id"],
+                  legacy_falsy_parent_count=0, legacy_falsy_parent_artifacts=[],
+                  legacy_nonlist_empty_children_count=0, legacy_nonlist_empty_children_artifacts=[],
+                  unverified_checks=["library_lock_acquisition", "transaction_dir_durability_probe",
+                                     "running_process_orphans", "deep_cleanup_target_verification"])
+    for name, field in sorted(artifacts.items()):
+        rows = read(safe_path(root, name)).get(field)
+        counts = {"legacy_falsy_parent": 0, "legacy_nonlist_empty_children": 0}
+        for row, *_ in _walk_ontology(rows, allow_legacy_compat=True):
+            if row.get("parent") is not None and not isinstance(row["parent"], str):
+                counts["legacy_falsy_parent"] += 1
+            if not isinstance(row.get("children", []), list):
+                counts["legacy_nonlist_empty_children"] += 1
+        for key, count in counts.items():
+            if count:
+                report[key + "_count"] += count
+                report[key + "_artifacts"].append(name)
+    return report
+
+
+def _assert_isolated_regular_file(path):
+    require(not redirected(path), "unsafe_legacy_file")
+    info = path.lstat()
+    require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "unsafe_legacy_file")
+
+
+def _read_isolated_legacy_yaml(path):
+    _assert_isolated_regular_file(path)
+    return read(path)
+
+
+def _legacy_metadata_paths(base):
+    yield from sorted((base / "raw").glob("*.meta.yaml"))
+    yield from sorted((base / "meta/ontology").glob("*.ontology.yaml"))
+    for name in ("wiki/index.yaml", "meta/ontology/global_ontology.yaml"):
+        yield base / name
+
+
+def _check_legacy_redirects(base, *, full=False):
+    _check_base_and_ancestors(base)
+    for folder in (".runtime", "raw", "wiki", "meta", "meta/ontology"):
+        require(not redirected(base / folder), "redirected_legacy_path")
+    if not full:
+        for path in _legacy_metadata_paths(base):
+            require(not redirected(path), "redirected_legacy_path")
+        return
+    # Inspect a directory before enumerating it. In particular, never descend
+    # into a junction below originals or let a redirected .env reach the loader.
+    pending = [base / name for name in (".env", "raw", "wiki", "meta/ontology",
+                                         "meta/relations", "originals")]
+    files = []
+    while pending:
+        path = pending.pop()
+        require(not redirected(path), "redirected_legacy_path")
+        if path.is_dir():
+            pending.extend(path.iterdir())
+        elif path.exists():
+            files.append(path)
+    for path in files:
+        _assert_isolated_regular_file(path)
+
+
+def _check_legacy_metadata_identities(base):
+    for path in _legacy_metadata_paths(base):
+        if present(path):
+            _assert_isolated_regular_file(path)
+
+
+def _collect_legacy_ontology_structure(base):
+    statuses = {}
+    for path in sorted((base / "raw").glob("*.meta.yaml")):
+        meta = _read_isolated_legacy_yaml(path)
+        doc, status = meta.get("id"), meta.get("status")
+        require(token(doc) and doc + ".meta.yaml" == path.name and doc not in statuses, "invalid_meta_id")
+        require(status != "compiling", "bootstrap_blocked")
+        require(status in ("compiled", "raw", "error"), "invalid_meta_status")
+        statuses[doc] = status
+    path = base / "wiki/index.yaml"
+    index = _read_isolated_legacy_yaml(path) if present(path) else {"documents": []}
+    _validate_index_searchable_fields(index)
+    active = _by_id(index.get("documents"))
+    require(active.keys() <= statuses.keys(), "index_doc_missing_meta")
+    require(all(statuses[doc] == "compiled" for doc in active), "index_meta_status_conflict")
+    require(all(doc in active for doc, status in statuses.items() if status == "compiled"),
+            "compiled_missing_index")
+    terms, parents, extracts = {}, [], []
+    for doc in sorted(active):
+        path = base / "meta/ontology" / (doc + ".ontology.yaml")
+        require(present(path), "invalid_ontology")
+        data = _read_isolated_legacy_yaml(path)
+        require(data.get("doc_id") == doc, "artifact_id_conflict")
+        rows = data.get("ontology_nodes")
+        extracts.append((doc, rows))
+        for _, term, parent, definition in _walk_ontology(rows):
+            _merge_ontology_term(terms, term, parent, definition)
+            if parent:
+                parents.append(parent)
+    missing = [name for name in parents if name not in terms]
+    return dict(terms=terms, extracts=extracts, missing=missing)
+
+
+def _flatten_legacy_global_ontology(path):
+    data = _read_isolated_legacy_yaml(path)
+    terms = {}
+    for _, term, parent, definition in _walk_ontology(
+            data.get("ontology_tree"), err_code="invalid_legacy_global_ontology",
+            allow_none_definition=True):
+        _merge_ontology_term(terms, term, parent, definition)
+    return terms
+
+
+def _prove_legacy_rebuild(seed, extracts, tree):
+    rebuilt = _rebuild_ontology_from_sources(
+        seed, extracts, tree, strict_sources={"seed", *(doc for doc, _ in extracts)})
+    require(rebuilt == tree, "ontology_mismatch")
+
+
+def _build_minimal_legacy_seed(base, structure):
+    global_path = base / "meta/ontology/global_ontology.yaml"
+    global_nodes = _flatten_legacy_global_ontology(global_path) if present(global_path) else {}
+    doc_terms = structure["terms"]
+    missing = structure["missing"]
+    pending = sorted(set(missing))
+    seed_terms, shared = {}, []
+    while pending:
+        name = pending.pop()
+        if not name or name in seed_terms:
+            continue
+        require(name in global_nodes, "dangling_parent")
+        ancestor = global_nodes[name]
+        if name in doc_terms:
+            owned = doc_terms[name]
+            require(ancestor["parent"] == owned["parent"]
+                    and ancestor["definition"] in ("", owned["definition"]), "conflicting_term")
+            ancestor = owned
+            shared.append(name)
+        seed_terms[name] = ancestor
+        pending.append(ancestor["parent"])
+
+    seed = ontology_tree({"ontology_tree": []}, [list(seed_terms.values())])
+    extracts = structure["extracts"]
+    tree = ontology_tree(seed, [rows for _, rows in extracts])
+    _prove_legacy_rebuild(seed, extracts, tree)
+    report = dict(status="ok", compiled_documents=len(extracts), seed_nodes=len(seed_terms),
+                  dangling_parent_ref_count=len(missing), dangling_parent_count=len(set(missing)),
+                  shared_ancestors=sorted(shared),
+                  shared_ancestor_note="共享祖先的定义将保留在种子中，删除原文档后仍保留。" if shared else "")
+    return seed, report
+
+
+def diagnose_legacy_ontology(base):
+    """Local metadata only. External transaction state and full artifacts remain unverified."""
+    _check_legacy_redirects(base, full=False)
+    _check_legacy_metadata_identities(base)
+    require(not any(present(base / name) for name in (PUB, RECEIPTS, INTENT, STAGING_INTENT, CLEANUP_INTENT))
+            and not list((base / ".runtime").glob("bootstrap-seed-*")), "bootstrap_blocked")
+    structure = _collect_legacy_ontology_structure(base)
+    _, report = _build_minimal_legacy_seed(base, structure)
+    return dict(report, local_markers_v1=True, unverified_checks=[
+        "runtime_configuration", "external_transaction_dir", "upload_intake", "originals",
+        "raw_text", "summaries", "relations", "library_lock_acquisition", "running_process_orphans",
+    ])
+
+
+def extract_legacy_seed(base, *, cfg=None):
+    """Prove the candidate against the full bootstrap inventory before returning bytes."""
+    _check_legacy_redirects(base, full=True)
+    _check_legacy_metadata_identities(base)
+    cfg = cfg or load_compile_runtime_config(base)
+    validate_v2_transaction_dir(base, cfg.transaction_dir)
+    require(evaluate_library_mode(base, cfg) == "v1" and not entries(cfg.transaction_dir)
+            and not entries(cfg.upload_intake_dir) and not any(v1.find_orphan_compiling_docs(base)),
+            "bootstrap_blocked")
+    structure = _collect_legacy_ontology_structure(base)
+    seed, report = _build_minimal_legacy_seed(base, structure)
+    seed_bytes = encode(seed)
+    inv = inventory(base, seed_bytes)
+    _validate_index_searchable_fields(inv.index)
+    extracts = []
+    for doc, artifacts in inv.derived.items():
+        _validate_summary_searchable_fields(parse_yaml(artifacts["summary.yaml"]))
+        extracts.append((doc, parse_yaml(artifacts["ontology.yaml"])["ontology_nodes"]))
+    for entity, name in enumerate(("knowledge_graph.yaml", "entity_relations.yaml")):
+        normalize_edges(parse_yaml(inv.generation[name])["edges"], inv.documents, entity, legacy=True)
+    _prove_legacy_rebuild(seed, extracts, parse_yaml(inv.generation["global_ontology.yaml"]))
+    return seed_bytes, report

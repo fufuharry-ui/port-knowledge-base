@@ -66,6 +66,7 @@ export default function WikiPage() {
         setSnapshot(data);
         const discovered = pendingJobs(data).filter(job => !stopped.current.has(job.job_id));
         if (discovered.length) setTrackedJobs(prev => {
+            if (discovered.every(job => prev[job.job_id] === job.doc_id)) return prev;
             const next = { ...prev };
             for (const job of discovered) next[job.job_id] = job.doc_id;
             return next;
@@ -146,8 +147,14 @@ export default function WikiPage() {
     }, [hasPending, loadSnapshot, trackedJobs, pushToast]);
 
     const compiled = docs.filter(d => d.status === 'compiled').length;
-    const pendingCount = docs.filter(d => d.status === 'raw' || d.status === 'compiling'
-        || d.status === 'legacy_raw' || jobPending(d.latest_job)).length;
+    const pendingDocIds = new Set(docs.filter(d => d.status === 'raw' || d.status === 'compiling'
+        || d.status === 'legacy_raw' || jobPending(d.latest_job)).map(d => d.id));
+    const activeJob = snapshot?.active_job;
+    if (activeJob && jobPending(activeJob)) pendingDocIds.add(activeJob.doc_id);
+    const unlistedActiveUpload = activeJob && jobPending(activeJob) && activeJob.kind === 'upload'
+        && !docs.some(d => d.id === activeJob.doc_id) ? activeJob : null;
+    const rollingBack = unlistedActiveUpload?.state === 'ROLLBACKING';
+    const uploadState = rollingBack ? '正在回滚上传' : '正在编译上传的文档';
 
     return (
         <div className="mx-auto max-w-6xl px-6 py-10">
@@ -170,6 +177,13 @@ export default function WikiPage() {
                 </p>
             )}
 
+            {unlistedActiveUpload && (
+                <p data-testid="inflight-upload-banner" role="status"
+                    className="mt-2 rounded-md bg-warning-soft p-3 text-sm text-warning-ink">
+                    {uploadState} · {unlistedActiveUpload.doc_id}
+                </p>
+            )}
+
             {snapshot?.recent_unpublished_jobs?.map(job => (
                 <p key={job.job_id} role="status" className="mt-2 rounded-md bg-danger-soft p-3 text-sm text-danger-ink">
                     上传未发布 · {job.doc_id} · {getCompileErrorMessage(job.error_code)}
@@ -180,7 +194,8 @@ export default function WikiPage() {
             <div className="mt-6 grid grid-cols-2 gap-3 sm:grid-cols-3">
                 <StatTile icon={FileText} label="文档总数" value={<span data-testid="doc-count">{total}</span>} />
                 <StatTile icon={CheckCircle2} label="已编译" value={compiled} tone="success" />
-                <StatTile icon={Clock} label="编译中 / 待编译" value={pendingCount} tone={pendingCount > 0 ? 'warning' : 'default'} />
+                <StatTile icon={Clock} label="编译中 / 待编译" value={<span data-testid="pending-count">{pendingDocIds.size}</span>}
+                    tone={pendingDocIds.size > 0 ? 'warning' : 'default'} />
             </div>
 
             {/* 加载:骨架屏(替代裸 spinner) */}
@@ -209,13 +224,15 @@ export default function WikiPage() {
                 <div className="mt-8" data-testid="empty-state">
                     <EmptyState
                         icon={FileText}
-                        title="暂无文档"
-                        description="上传第一份文件,开始构建你的港口智慧化知识库。"
-                        action={
+                        title={unlistedActiveUpload ? uploadState : '暂无文档'}
+                        description={unlistedActiveUpload
+                            ? (rollingBack ? '文档尚未发布，回滚完成后可重新上传。' : '发布完成后，文档会自动显示在这里。')
+                            : '上传第一份文件,开始构建你的港口智慧化知识库。'}
+                        action={!unlistedActiveUpload && (
                             <Link href="/upload">
                                 <Button><Upload size={16} />去上传</Button>
                             </Link>
-                        }
+                        )}
                     />
                 </div>
             )}

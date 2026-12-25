@@ -942,8 +942,10 @@ async def graph_data():
 async def ontology_data():
     """Return the global ontology tree (供前端本体视图;Big-Loop #1 新增)。"""
     ont_file = META_DIR / "ontology" / "global_ontology.yaml"
-    if active_snapshot():
-        return active_snapshot().ontology
+    snap = active_snapshot()
+    if snap:
+        return {**snap.ontology, "last_updated": snap.ontology.get("last_updated"),
+                "generation_id": snap.row["generation_id"]}
     if not ont_file.exists():
         return {"ontology_tree": [], "total_nodes": 0, "last_updated": None}
     with open(ont_file, "r", encoding="utf-8") as f:

@@ -222,7 +222,11 @@ def _inventory(base, seed):
             artifacts[kind + ".yaml"] = encode(item)
             used.add(path)
         derived[doc] = artifacts
-    tree = ontology_tree(parse_yaml(seed), nodes)
+    seed_obj = parse_yaml(seed)
+    tree = ontology_tree(seed_obj, nodes)
+    extracts = [(doc, parse_yaml(artifacts["ontology.yaml"])["ontology_nodes"])
+                for doc, artifacts in derived.items()]
+    _prove_legacy_rebuild(seed_obj, extracts, tree)
     candidates = ("originals/**/*", "raw/*.txt", "wiki/*.summary.yaml",
                   "meta/ontology/*.ontology.yaml", "meta/relations/*.relations.yaml")
     extras = sorted(p.relative_to(base).as_posix() for pattern in candidates
@@ -674,7 +678,9 @@ def verify_generation(root, row, registry):
         else:
             require(set(hashes) - {"relations.yaml"} == {".owner.yaml", "summary.yaml", "ontology.yaml"},
                     "derived_schema")
-    if gen_id != "G1":
+    if gen_id == "G1":
+        _verify_g1_ontology(root, row["seed_sha256"], docs, read(folder / "global_ontology.yaml"))
+    else:
         for entity, name in enumerate(("knowledge_graph.yaml", "entity_relations.yaml")):
             edges = read(folder / name)["edges"]
             require(normalize_edges(edges, docs, entity) == edges, "invalid_contribution")
@@ -707,7 +713,7 @@ def generation(root, row):
     return read(safe_path(root, "generations/" + row["generation_id"] + "/generation.yaml"))
 
 
-def verify_delta(root, previous, row):
+def verify_delta(root, previous, row, *, g1_objects=None):
     require(row["base_generation_id"] == previous["generation_id"]
             and row["base_generation_sha256"] == previous["generation_sha256"]
             and row["seed_sha256"] == previous["seed_sha256"], "wrong_base")
@@ -766,7 +772,7 @@ def verify_delta(root, previous, row):
             unchanged = [e for e in edges if e["source"] != doc]
         require(retained == unchanged, "edge_inheritance")
     tree = rebuild_active_ontology(root, row["seed_sha256"], after["documents"],
-                                   read(base_path / "global_ontology.yaml"))
+                                   read(base_path / "global_ontology.yaml"), g1_objects=g1_objects)
     require(read(next_path / "global_ontology.yaml") == tree, "ontology_mismatch")
     for obj in before["objects"].keys() & after["objects"].keys():
         require(before["objects"][obj] == after["objects"][obj], "object_changed")
@@ -834,9 +840,11 @@ def _verify_static(base, pending=None, allowed_tmp=(), *, ahead=None, registry_b
         require(row["state"] == "COMMITTED" and row["job_id"] not in commits
                 and row["generation_id"] not in generations and size >= last
                 and (row["kind"] == "bootstrap") == (i == 0), "invalid_history")
-        verify_generation(root, row, ids)
-        if i:
-            verify_delta(root, history[i-1], row)
+        verified = verify_generation(root, row, ids)
+        if i == 0:
+            g1_objects = {target for target in verified if target.startswith("derived/")}
+        else:
+            verify_delta(root, history[i-1], row, g1_objects=g1_objects)
         generations.add(row["generation_id"])
         commits[row["job_id"]] = row
         last = size
@@ -960,39 +968,82 @@ def _merge_ontology_term(terms, term, parent, definition):
     terms[term] = dict(term=term, parent=parent, definition=definition)
 
 
-def _rebuild_ontology_from_sources(seed_tree, doc_extracts, previous_tree, *, strict_sources=None):
-    """Immutable sources own definitions. The previous generation supplies only paths."""
+def _rebuild_ontology_from_sources(
+    seed_tree, doc_extracts, previous_tree, *, strict_sources=None, strict_seed=False,
+    strict_grandparent_docs=None, superseded_hints=None,
+    allow_ancestor_materialization=True, allow_empty_def_upgrade=True,
+):
+    """Definitions belong to sources. Only later generations may inherit ancestor paths."""
+    strict_docs = set(strict_sources or ())
+    gp_strict = strict_docs if strict_grandparent_docs is None else set(strict_grandparent_docs)
     parents = {}
-    for _, name, parent, _ in _walk_ontology(previous_tree.get("ontology_tree"), allow_legacy_compat=True):
-        require(parents.setdefault(name, parent) == parent, "conflicting_term")
-    strict_sources = strict_sources or set()
+    if allow_ancestor_materialization:
+        for _, name, parent, _ in _walk_ontology(
+                previous_tree.get("ontology_tree"), allow_legacy_compat=True):
+            require(parents.setdefault(name, parent) == parent, "conflicting_term")
+
     terms, required, provenance = {}, {}, set()
-    for source, rows in [("seed", seed_tree.get("ontology_tree")), *doc_extracts]:
-        for node, term, parent, definition in _walk_ontology(
-                rows, allow_legacy_compat=source not in strict_sources):
+    superseded_set = set()
+
+    def merge(term, parent, definition):
+        old = terms.get(term)
+        if old is not None and not allow_empty_def_upgrade:
+            require(old["parent"] == parent and old["definition"] == definition, "conflicting_term")
+        else:
             _merge_ontology_term(terms, term, parent, definition)
-            provenance.add(term)
+        provenance.add(term)
+
+    # A document literally named "seed" must never change seed validation.
+    for node, term, parent, definition in _walk_ontology(
+            seed_tree.get("ontology_tree"), allow_legacy_compat=not strict_seed):
+        merge(term, parent, definition)
+        grand = node.get("grandparent")
+        if grand is not None:
+            require(parent and isinstance(grand, str) and grand.strip()
+                    and required.setdefault(parent, grand) == grand, "grandparent_conflict")
+    seed_terms = {t: dict(value) for t, value in terms.items()}
+
+    for doc, rows in doc_extracts:
+        parsed = list(_walk_ontology(rows, allow_legacy_compat=doc not in strict_docs))
+        doc_own_terms = {term for _, term, _, _ in parsed}
+        doc_parent_gp = {}
+        for node, term, parent, definition in parsed:
+            merge(term, parent, definition)
             grand = node.get("grandparent")
-            if grand is not None:
-                require(parent and isinstance(grand, str) and grand.strip()
-                        and required.setdefault(parent, grand) == grand, "grandparent_conflict")
+            if grand is None:
+                continue
+            require(parent and isinstance(grand, str) and grand.strip(), "grandparent_conflict")
+            require(doc_parent_gp.setdefault(parent, grand) == grand, "grandparent_conflict")
+            if doc not in gp_strict and parent in seed_terms and parent not in doc_own_terms:
+                if seed_terms[parent]["parent"] != grand:
+                    superseded_set.add((doc, term, parent, grand))
+            else:
+                require(required.setdefault(parent, grand) == grand, "grandparent_conflict")
+
     pending = [value["parent"] for value in terms.values()]
     while pending:
         name = pending.pop()
         if not name or name in provenance:
             continue
-        require(name in parents or name in required, "dangling_parent")
+        require(allow_ancestor_materialization and (name in parents or name in required),
+                "dangling_parent")
         parent = parents.get(name, required.get(name))
         provenance.add(name)
         terms[name] = dict(term=name, parent=parent, definition="")
         pending.append(parent)
     for term, grand in required.items():
         require(terms[term]["parent"] == grand, "grandparent_conflict")
-    return ontology_tree({"ontology_tree": []}, [list(terms.values())])
+    result = ontology_tree({"ontology_tree": []}, [list(terms.values())])
+    if superseded_hints is not None:
+        superseded_hints[:] = [
+            dict(doc_id=d, term=t, parent=p, declared_grandparent=g,
+                 authoritative_parent=seed_terms[p]["parent"])
+            for d, t, p, g in sorted(superseded_set)
+        ]
+    return result
 
 
-def rebuild_active_ontology(root, seed_hash, docs, previous, *, strict_docs=None):
-    seed = read(safe_path(root, f"seeds/{seed_hash}.yaml"))
+def _compiled_extracts(root, docs):
     sources = []
     for doc, d in docs.items():
         if d["status"] == "compiled":
@@ -1001,7 +1052,42 @@ def rebuild_active_ontology(root, seed_hash, docs, previous, *, strict_docs=None
             require(extract.get("doc_id") == doc and isinstance(extract.get("ontology_nodes"), list),
                     "invalid_ontology")
             sources.append((doc, extract["ontology_nodes"]))
-    return _rebuild_ontology_from_sources(seed, sources, previous, strict_sources=strict_docs)
+    return sources
+
+
+def _verify_g1_ontology(root, seed_hash, docs, g1_ont):
+    seed = read(safe_path(root, f"seeds/{seed_hash}.yaml"))
+    extracts = _compiled_extracts(root, docs)
+    rebuilt = _rebuild_ontology_from_sources(
+        seed, extracts, {"ontology_tree": []}, strict_sources=None, strict_seed=False,
+        strict_grandparent_docs=set(), allow_ancestor_materialization=False,
+        allow_empty_def_upgrade=False)
+    require(rebuilt == g1_ont, "ontology_mismatch")
+
+
+def _g1_migrated_docs(root, docs, *, g1_objects=None):
+    """Match the entire immutable artifact path. A later compile loses legacy status."""
+    if g1_objects is None:
+        if not present(root / "applied_history.yaml"):
+            return set()
+        g1_row = history_rows(root)[0]
+        require(g1_row["kind"] == "bootstrap" and g1_row["generation_id"] == "G1", "invalid_history")
+        g1_objects = generation(root, g1_row)["objects"]
+    return {doc for doc, d in docs.items() if d["status"] == "compiled"
+            and f"derived/{doc}/{d['doc_version_id']}/{d['compile_id']}" in g1_objects}
+
+
+def rebuild_active_ontology(root, seed_hash, docs, previous, *, strict_docs=None,
+                            superseded_hints=None, g1_objects=None):
+    seed = read(safe_path(root, f"seeds/{seed_hash}.yaml"))
+    sources = _compiled_extracts(root, docs)
+    compiled_docs = {doc for doc, _ in sources}
+    g1_docs = _g1_migrated_docs(root, docs, g1_objects=g1_objects)
+    gp_strict = (compiled_docs - g1_docs) | set(strict_docs or ())
+    return _rebuild_ontology_from_sources(
+        seed, sources, previous, strict_sources=strict_docs, strict_seed=False,
+        strict_grandparent_docs=gp_strict, superseded_hints=superseded_hints,
+        allow_ancestor_materialization=True, allow_empty_def_upgrade=True)
 
 
 def _validate_index_searchable_fields(index: dict):
@@ -1047,7 +1133,9 @@ def audit_v2_ontology_history(base: Path) -> dict:
     verify_static(base, strict_accepted=True)
     snap = PublishedSnapshotReader(base, cfg).load()
     root = base / PUB
-    rebuilt = rebuild_active_ontology(root, snap.row["seed_sha256"], snap.documents, snap.ontology)
+    hints = []
+    rebuilt = rebuild_active_ontology(root, snap.row["seed_sha256"], snap.documents, snap.ontology,
+                                      superseded_hints=hints)
     require(rebuilt == snap.ontology, "ontology_mismatch")
     _validate_index_searchable_fields(snap.index)
     for summary in snap.summaries.values():
@@ -1061,6 +1149,8 @@ def audit_v2_ontology_history(base: Path) -> dict:
             if name.startswith("derived/"):
                 artifacts[name + "/ontology.yaml"] = "ontology_nodes"
     report = dict(status="ok", generation_id=snap.row["generation_id"],
+                  superseded_grandparent_hint_count=len(hints),
+                  superseded_grandparent_docs=sorted({hint["doc_id"] for hint in hints}),
                   legacy_falsy_parent_count=0, legacy_falsy_parent_artifacts=[],
                   legacy_nonlist_empty_children_count=0, legacy_nonlist_empty_children_artifacts=[],
                   unverified_checks=["library_lock_acquisition", "transaction_dir_durability_probe",
@@ -1161,25 +1251,44 @@ def _collect_legacy_ontology_structure(base):
     return dict(terms=terms, extracts=extracts, missing=missing)
 
 
-def _flatten_legacy_global_ontology(path):
-    data = _read_isolated_legacy_yaml(path)
-    terms = {}
-    for _, term, parent, definition in _walk_ontology(
-            data.get("ontology_tree"), err_code="invalid_legacy_global_ontology",
-            allow_none_definition=True):
+def _load_legacy_global_ontology(path):
+    _assert_isolated_regular_file(path)
+    raw_bytes = path.read_bytes()
+    digest = sha(raw_bytes)
+    data = parse_yaml(raw_bytes)
+    code = "invalid_legacy_global_ontology"
+    require(isinstance(data, dict), code)
+    terms, required = {}, {}
+    for node, term, parent, definition in _walk_ontology(
+            data.get("ontology_tree"), err_code=code, allow_none_definition=True):
         _merge_ontology_term(terms, term, parent, definition)
-    return terms
+        grand = node.get("grandparent")
+        if grand is not None:
+            require(parent and isinstance(grand, str) and grand.strip()
+                    and required.setdefault(parent, grand) == grand, code)
+    for parent, grand in required.items():
+        require(parent in terms and terms[parent]["parent"] == grand, code)
+    return terms, digest
+
+
+def _flatten_legacy_global_ontology(path):
+    return _load_legacy_global_ontology(path)[0]
 
 
 def _prove_legacy_rebuild(seed, extracts, tree):
+    hints = []
     rebuilt = _rebuild_ontology_from_sources(
-        seed, extracts, tree, strict_sources={"seed", *(doc for doc, _ in extracts)})
+        seed, extracts, {"ontology_tree": []}, strict_sources={doc for doc, _ in extracts},
+        strict_seed=True, strict_grandparent_docs=set(), superseded_hints=hints,
+        allow_ancestor_materialization=False, allow_empty_def_upgrade=False)
     require(rebuilt == tree, "ontology_mismatch")
+    return hints
 
 
 def _build_minimal_legacy_seed(base, structure):
     global_path = base / "meta/ontology/global_ontology.yaml"
-    global_nodes = _flatten_legacy_global_ontology(global_path) if present(global_path) else {}
+    global_present = present(global_path)
+    global_nodes, global_sha = _load_legacy_global_ontology(global_path) if global_present else ({}, None)
     doc_terms = structure["terms"]
     missing = structure["missing"]
     pending = sorted(set(missing))
@@ -1202,12 +1311,15 @@ def _build_minimal_legacy_seed(base, structure):
     seed = ontology_tree({"ontology_tree": []}, [list(seed_terms.values())])
     extracts = structure["extracts"]
     tree = ontology_tree(seed, [rows for _, rows in extracts])
-    _prove_legacy_rebuild(seed, extracts, tree)
+    hints = _prove_legacy_rebuild(seed, extracts, tree)
     report = dict(status="ok", compiled_documents=len(extracts), seed_nodes=len(seed_terms),
+                  superseded_grandparent_hints=hints,
+                  superseded_grandparent_hint_count=len(hints),
+                  superseded_grandparent_docs=sorted({hint["doc_id"] for hint in hints}),
                   dangling_parent_ref_count=len(missing), dangling_parent_count=len(set(missing)),
                   shared_ancestors=sorted(shared),
                   shared_ancestor_note="共享祖先的定义将保留在种子中，删除原文档后仍保留。" if shared else "")
-    return seed, report
+    return seed, tree, (global_present, global_sha), report
 
 
 def diagnose_legacy_ontology(base):
@@ -1217,7 +1329,7 @@ def diagnose_legacy_ontology(base):
     require(not any(present(base / name) for name in (PUB, RECEIPTS, INTENT, STAGING_INTENT, CLEANUP_INTENT))
             and not list((base / ".runtime").glob("bootstrap-seed-*")), "bootstrap_blocked")
     structure = _collect_legacy_ontology_structure(base)
-    _, report = _build_minimal_legacy_seed(base, structure)
+    _, _, _, report = _build_minimal_legacy_seed(base, structure)
     return dict(report, local_markers_v1=True, unverified_checks=[
         "runtime_configuration", "external_transaction_dir", "upload_intake", "originals",
         "raw_text", "summaries", "relations", "library_lock_acquisition", "running_process_orphans",
@@ -1234,9 +1346,18 @@ def extract_legacy_seed(base, *, cfg=None):
             and not entries(cfg.upload_intake_dir) and not any(v1.find_orphan_compiling_docs(base)),
             "bootstrap_blocked")
     structure = _collect_legacy_ontology_structure(base)
-    seed, report = _build_minimal_legacy_seed(base, structure)
+    seed, precheck_tree, global_fp, report = _build_minimal_legacy_seed(base, structure)
     seed_bytes = encode(seed)
     inv = inventory(base, seed_bytes)
+    _check_legacy_metadata_identities(base)
+    global_path = base / "meta/ontology/global_ontology.yaml"
+    require(present(global_path) == global_fp[0], "ontology_mismatch")
+    if global_fp[0]:
+        _, digest = _load_legacy_global_ontology(global_path)
+        require(digest == global_fp[1], "ontology_mismatch")
+    expected = dict(structure["extracts"])
+    compiled = {doc for doc, item in inv.documents.items() if item["status"] == "compiled"}
+    require(compiled == inv.derived.keys() == expected.keys(), "ontology_mismatch")
     _validate_index_searchable_fields(inv.index)
     extracts = []
     for doc, artifacts in inv.derived.items():
@@ -1244,5 +1365,9 @@ def extract_legacy_seed(base, *, cfg=None):
         extracts.append((doc, parse_yaml(artifacts["ontology.yaml"])["ontology_nodes"]))
     for entity, name in enumerate(("knowledge_graph.yaml", "entity_relations.yaml")):
         normalize_edges(parse_yaml(inv.generation[name])["edges"], inv.documents, entity, legacy=True)
-    _prove_legacy_rebuild(seed, extracts, parse_yaml(inv.generation["global_ontology.yaml"]))
+    require(dict(extracts) == expected, "ontology_mismatch")
+    tree = parse_yaml(inv.generation["global_ontology.yaml"])
+    require(tree == precheck_tree, "ontology_mismatch")
+    superseded_full = _prove_legacy_rebuild(seed, extracts, tree)
+    require(superseded_full == report["superseded_grandparent_hints"], "ontology_mismatch")
     return seed_bytes, report

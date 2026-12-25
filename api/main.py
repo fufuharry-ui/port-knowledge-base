@@ -1136,7 +1136,7 @@ async def ingest_document(
 # ─── POST /api/v1/search (sync JSON) ─────────────────────────────────────────
 
 def _search_error_message(error: Exception, context: str) -> str:
-    return f"⚠️ {QUOTA_MESSAGE}" if is_quota_error(error) else f"⚠️ {context}: {error}"
+    return f"⚠️ {QUOTA_MESSAGE}" if is_quota_error(error) else f"⚠️ {context}，请稍后重试"
 
 
 def _audit_base(request: Request) -> Path:
@@ -1186,13 +1186,14 @@ def _live_conflicts(request: Request):
         return extract_effective_contradictions(load_contradictions())
 
 
-def _context_for_stream(query, docs, index, projected, history=None):
-    if not active_snapshot():
+def _context_for_stream(query, docs, index, projected, history=None, *, verify_evidence=False):
+    if not active_snapshot() and not verify_evidence:
         return docs, projected, {}
-    built = _search_module._build_layer3_context_detailed(query, docs, index, history)
+    built = _search_module._build_layer3_context_detailed(
+        query, docs, index, history, require_nonempty_text=True)
     used = built[2] if built else []
     ids = {d["id"] for d in used}
-    conflicts = [r for r in projected if {r["doc_a"], r["doc_b"]} <= ids]
+    conflicts = [r for r in projected or () if {r["doc_a"], r["doc_b"]} <= ids]
     return used, conflicts, {"prepared_context": built}
 
 
@@ -1201,12 +1202,14 @@ async def search_endpoint(request: SearchQuery, http_request: Request):
         client = get_llm_client()
         base = _audit_base(http_request)
         with audit_context(base=base), bind_log_directory(base / "wiki"):
-            if active_snapshot():
-                used = []
+            used = []
+            if active_snapshot() or search is _search_module.search:
                 answer = search(request.query, client, verbose=False, used_docs_out=used)
+            else:
+                answer = search(request.query, client, verbose=False)
+            if active_snapshot() or used:
                 return {"answer": answer, "sources": [
-                    {"doc_id": d["id"], "title": d.get("title", d["id"])} for d in used]}
-            answer = search(request.query, client, verbose=False)
+                    {"doc_id": d["id"], "title": d.get("title") or d["id"]} for d in used]}
         # Extract source doc_ids from answer text
         import re
         source_ids = list({m for m in re.findall(r'\[?(doc_\w+)\]?', answer)})
@@ -1251,11 +1254,19 @@ async def search_stream(q: str, http_request: Request):
             except Exception as exc:
                 if is_quota_error(exc):
                     raise
-                top_docs = candidates[:3]
+                top_docs = []
 
-            top_docs, projected_hits, extra = _context_for_stream(q, top_docs, index, projected)
+            used_fallback = not top_docs
+            if used_fallback:
+                top_docs = _search_module.select_layer2_fallback(candidates, q, limit=3, ontology=ontology)
+            top_docs, projected_hits, extra = _context_for_stream(
+                q, top_docs, index, projected, verify_evidence=used_fallback)
+            if not top_docs:
+                yield {"data": json.dumps({"delta": "⚠️ 未找到相关文档，请调整检索词。"})}
+                yield {"data": "[DONE]"}
+                return
             # Emit sources as delta header
-            id_to_title = {d["id"]: d.get("title", d["id"]) for d in candidates}
+            id_to_title = {d["id"]: d.get("title") or d["id"] for d in top_docs}
             source_ids = [d["id"] for d in top_docs]
             sources_line = "📎 **来源：** " + " | ".join(
                 f"`{sid}` {id_to_title.get(sid, '')}" for sid in source_ids
@@ -1299,18 +1310,28 @@ async def qa_stream(request: QAQuery, http_request: Request):
 
             # Big-Loop #1: 本体查询扩展(缺失则降级纯 BM25)
             ontology = _load_ontology()
+            history_kwargs = {"history": request.history} if request.history else {}
             expansion_terms = []
             if ontology:
                 try:
-                    expansion_terms = expand_query_with_ontology(
-                        request.query, ontology.get("ontology_tree", [])
-                    )
+                    queries = (request.query, _search_module.build_retrieval_query(
+                        request.query, request.history))
+                    expansion_terms = list(dict.fromkeys(
+                        term for query in dict.fromkeys(queries)
+                        for term in expand_query_with_ontology(query, ontology.get("ontology_tree", []))
+                    ))
                 except Exception:
                     expansion_terms = []
 
             # Step 1: Thought - BM25 filter
             yield {"data": json.dumps({"type": "thought", "step": 1, "message": "🔍 BM25 关键词初筛中..."})}
-            candidates = layer1_filter(request.query, index, top_k=20, ontology=ontology)
+            if request.history and layer1_filter is _search_module.layer1_filter:
+                candidates, hist_added_ids = _search_module._layer1_filter_with_history_ids(
+                    request.query, index, top_k=20, ontology=ontology, history=request.history)
+            else:
+                candidates = layer1_filter(request.query, index, top_k=20, ontology=ontology,
+                                           **history_kwargs)
+                hist_added_ids = None
 
             # Step 1.5: 本体扩展的可 thought(若有扩展词,显式告知用户)
             if expansion_terms:
@@ -1325,19 +1346,29 @@ async def qa_stream(request: QAQuery, http_request: Request):
             # Step 2: Thought - LLM scoring
             yield {"data": json.dumps({"type": "thought", "step": 2, "message": f"🧠 LLM 精选候选文档 ({len(candidates)} → Top-5)..."})}
             try:
-                top_docs = layer2_score(request.query, candidates, client, model, top_k=5)
+                top_docs = layer2_score(request.query, candidates, client, model, top_k=5, **history_kwargs)
             except PublishError:
                 raise
             except Exception as exc:
                 if is_quota_error(exc):
                     raise
-                top_docs = candidates[:3]
+                top_docs = []
 
+            used_fallback = not top_docs
+            if used_fallback:
+                top_docs = _search_module.select_layer2_fallback(
+                    candidates, request.query, request.history, limit=3, ontology=ontology,
+                    history_doc_ids=hist_added_ids)
             top_docs, projected_hits, extra = _context_for_stream(
-                request.query, top_docs, index, projected, request.history)
+                request.query, top_docs, index, projected, request.history,
+                verify_evidence=used_fallback)
+            if not top_docs:
+                yield {"data": json.dumps({"type": "delta", "text": "⚠️ 未找到相关文档，请调整提问关键词。"})}
+                yield {"data": json.dumps({"type": "done"})}
+                return
             # Step 3: Emit sources
             source_ids = [d["id"] for d in top_docs]
-            id_to_title = {d["id"]: d.get("title", d["id"]) for d in top_docs}
+            id_to_title = {d["id"]: d.get("title") or d["id"] for d in top_docs}
             citations = [
                 {"ref": f"[{i+1}]", "doc_id": sid, "title": id_to_title.get(sid)}
                 for i, sid in enumerate(source_ids)

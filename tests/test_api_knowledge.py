@@ -205,21 +205,25 @@ class TestWikiIndex:
 class TestRelateEndpoint:
     """POST /api/v1/relate/{doc_id} 手动触发关系检测"""
 
-    def test_relate_trigger_accepted(self, client):
-        """存在摘要的文档触发关系重算应返回 202"""
-        test_client, tmp_path = client
-        doc_id = "doc_001"
-        # 创建 summary 文件
-        with open(tmp_path / "wiki" / f"{doc_id}.summary.yaml", "w", encoding="utf-8") as f:
-            yaml.dump({"doc_id": doc_id, "abstract": "测试摘要"}, f, allow_unicode=True)
+    @staticmethod
+    def denied(client, doc):
+        from test_publish_locks_and_binding import snapshot
 
-        with patch("app.routers.knowledge.compile_then_relate"):
-            response = test_client.post(f"/api/v1/relate/{doc_id}")
+        tc, base = client
+        before = snapshot(base)
+        with patch("fastapi.BackgroundTasks.add_task") as task, \
+             patch("app.utils.background.compile_then_relate") as worker:
+            response = tc.post(f"/api/v1/relate/{doc}")
+        assert response.status_code == 409
+        assert response.json() == {"detail": {"code": "legacy_app_write_disabled"}}
+        task.assert_not_called()
+        worker.assert_not_called()
+        assert snapshot(base) == before
 
-        assert response.status_code in (200, 202)
+    def test_relate_disabled_with_summary(self, client):
+        path = client[1] / "wiki/doc_001.summary.yaml"
+        path.write_text(yaml.safe_dump({"doc_id": "doc_001", "abstract": "测试摘要"}), encoding="utf8")
+        self.denied(client, "doc_001")
 
-    def test_relate_no_summary_returns_404(self, client):
-        """没有摘要的文档触发关系重算应返回 404"""
-        test_client, _ = client
-        response = test_client.post("/api/v1/relate/doc_nonexistent_zzz")
-        assert response.status_code == 404
+    def test_relate_disabled_before_summary_lookup(self, client):
+        self.denied(client, "doc_nonexistent_zzz")

@@ -1,18 +1,47 @@
 'use client';
-import React, { useState, useCallback, useRef } from 'react';
+import React, { useState, useCallback, useEffect, useRef } from 'react';
 import SearchBox from '@/components/SearchBox';
 import SearchResult from '@/components/SearchResult';
 import { Spinner } from '@/components/ui/Spinner';
-import { startStreamSearch } from '@/lib/sse';
+import { startStreamSearch, type EvidenceStatus } from '@/lib/sse';
 import type { SearchSource } from '@/lib/api';
+
+type PendingSource = { sources: SearchSource[]; status: EvidenceStatus };
+const LEGACY_PREFIX = '📎 **来源：** ';
+const LEGACY_FOOTER = /\n\n---\n(?:📎 \*\*引用来源:\*\*|🔎 \*\*检索候选（未支持上述问题，仅供参考）:\*\*)(?:\n- (?:\[[^\n\]]+\]|`[^\n`]+`) 《[^\n]+》)+\s*$/;
+
+function parseLegacyAnswer(first: string | null, full: string) {
+    if (!first?.startsWith(LEGACY_PREFIX) || !first.endsWith('\n\n')) return null;
+    const seen = new Map<string, SearchSource>();
+    for (const entry of first.slice(LEGACY_PREFIX.length, -2).split(' | ')) {
+        const match = /^`([A-Za-z0-9_][\w.-]*)` ([^`|\r\n]+)$/.exec(entry);
+        if (!match || !match[2].trim() || match[0] !== entry) return null;
+        const doc_id = match[1];
+        if (!seen.has(doc_id)) seen.set(doc_id, { doc_id, title: match[2].trim() });
+    }
+    let answer = full.slice(first.length);
+    let candidates = false;
+    for (let i = 0; i < 2; i++) {
+        const footer = LEGACY_FOOTER.exec(answer);
+        if (!footer) break;
+        if (footer[0].startsWith('\n\n---\n🔎')) candidates = true;
+        answer = answer.slice(0, footer.index);
+    }
+    return { answer, sources: answer.trim() ? [...seen.values()] : [], candidates };
+}
 
 export default function SearchPage() {
     const [answer, setAnswer] = useState('');
     const [sources, setSources] = useState<SearchSource[]>([]);
+    const [sourcesKind, setSourcesKind] = useState<'citations' | 'candidates'>('citations');
     const [isLoading, setIsLoading] = useState(false);
     const [thought, setThought] = useState('');
     const abortRef = useRef<AbortController | null>(null);
     const fullAnswerRef = useRef('');
+    const pendingSourceRef = useRef<PendingSource | null>(null);
+    const sourceInvalidatedRef = useRef(false);
+
+    useEffect(() => () => abortRef.current?.abort(), []);
 
     const handleSubmit = useCallback((query: string) => {
         abortRef.current?.abort();
@@ -21,30 +50,54 @@ export default function SearchPage() {
         setThought('');
         setIsLoading(true);
         fullAnswerRef.current = '';
+        pendingSourceRef.current = null;
+        sourceInvalidatedRef.current = false;
+        let firstDelta: string | null = null;
 
         const controller = startStreamSearch(query, {
             onThought: (_step, message) => {
                 setThought(message);
             },
             onDelta: (delta) => {
+                firstDelta ??= delta;
                 fullAnswerRef.current += delta;
                 setAnswer(fullAnswerRef.current);
                 setThought(''); // 首字到达后清空进度提示
             },
-            onDone: () => {
+            onSource: (items, status) => {
+                if (sourceInvalidatedRef.current) return;
+                if (status === 'invalid' || pendingSourceRef.current !== null) {
+                    sourceInvalidatedRef.current = true;
+                    pendingSourceRef.current = null;
+                    return;
+                }
+                pendingSourceRef.current = { sources: items, status };
+            },
+            onDone: (meta) => {
                 setIsLoading(false);
                 setThought('');
-                // 真实来源行格式(api/main.py):"📎 **来源：** `doc_id` 标题 | ...";
-                // 兼容旧 [doc_id] 标记。解析出 doc_id + 标题,供引用来源徽章穿梭。
-                const seen = new Map<string, string | undefined>();
-                for (const m of fullAnswerRef.current.matchAll(/[`[](doc_\w+)[`\]]\s*([^|\n`]*)/g)) {
-                    if (!seen.has(m[1])) seen.set(m[1], m[2].trim() || undefined);
+                const pending = pendingSourceRef.current;
+                pendingSourceRef.current = null;
+                if (meta?.completed !== true || meta.errored || sourceInvalidatedRef.current) return;
+                if (pending) {
+                    if (pending.status === 'supported' || pending.status === 'insufficient_evidence') {
+                        setSourcesKind(pending.status === 'supported' ? 'citations' : 'candidates');
+                        setSources(pending.sources);
+                    }
+                    return;
                 }
-                if (seen.size > 0) {
-                    setSources([...seen].map(([doc_id, title]) => ({ doc_id, title })));
+                if (meta.protocol !== 'legacy') return;
+                const legacy = parseLegacyAnswer(firstDelta, fullAnswerRef.current);
+                if (legacy) {
+                    setAnswer(legacy.answer);
+                    setSourcesKind(legacy.candidates ? 'candidates' : 'citations');
+                    setSources(legacy.sources);
                 }
             },
             onError: (err) => {
+                sourceInvalidatedRef.current = true;
+                pendingSourceRef.current = null;
+                setSources([]);
                 setAnswer(`⚠️ 检索错误: ${err.message}`);
                 setIsLoading(false);
                 setThought('');
@@ -76,7 +129,7 @@ export default function SearchPage() {
                 </div>
             )}
 
-            <SearchResult answer={answer} sources={sources} isLoading={isLoading} />
+            <SearchResult answer={answer} sources={sources} sourcesKind={sourcesKind} isLoading={isLoading} />
         </div>
     );
 }

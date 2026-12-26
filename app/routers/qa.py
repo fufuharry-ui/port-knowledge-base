@@ -15,10 +15,11 @@ import sys
 from pathlib import Path
 from typing import AsyncIterator
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 
-from app.config import Settings, get_settings
+from app.config import Settings, get_settings, verify_app_library_state, recheck_app_snapshot
+from api.publish_reader import active_snapshot, bound_stream
 from app.schemas import QARequest
 
 # 确保 scripts/ 可导入
@@ -54,13 +55,17 @@ async def search_stream_generator(
         return f"data: {json.dumps(obj, ensure_ascii=False)}\n\n"
 
     # ── 加载全局索引 ──────────────────────────────────────────────────────────
-    if not smod.INDEX_FILE.exists():
+    snap = active_snapshot()
+    if not snap and not smod.INDEX_FILE.exists():
         yield _sse({"type": "thought", "step": 1, "message": "⚠️ 知识库索引为空，请先执行 ingest & compile。"})
         yield _sse({"type": "done"})
         return
 
-    with open(smod.INDEX_FILE, "r", encoding="utf-8") as f:
-        index = yaml.safe_load(f) or {"documents": []}
+    if snap:
+        index = snap.index
+    else:
+        with open(smod.INDEX_FILE, "r", encoding="utf-8") as f:
+            index = yaml.safe_load(f) or {"documents": []}
 
     # ── Layer 1 ───────────────────────────────────────────────────────────────
     candidates = smod.layer1_filter(query, index, top_k=20)
@@ -183,8 +188,8 @@ async def search_stream_generator(
             delta_text = chunk.choices[0].delta.content or ""
             if delta_text:
                 yield _sse({"type": "delta", "text": delta_text})
-    except Exception as exc:
-        yield _sse({"type": "delta", "text": f"\n⚠️ 生成出错: {exc}"})
+    except Exception:
+        yield _sse({"type": "delta", "text": "回答生成失败，请重试"})
 
     yield _sse({"type": "done"})
 
@@ -200,16 +205,28 @@ async def qa_endpoint(
     推送顺序: thought(1) → thought(2) → thought(3) → source → entity
              → delta(×N LLM tokens) → done
     """
-    # 重定向 search 模块路径常量（与现有 search router 保持一致）
-    search_mod.BASE_DIR = settings.base_dir
-    search_mod.RAW_DIR = settings.raw_dir
-    search_mod.WIKI_DIR = settings.wiki_dir
-    search_mod.INDEX_FILE = settings.index_file
+    snap = verify_app_library_state(settings.base_dir)
+    if not snap:
+        search_mod.BASE_DIR = settings.base_dir
+        search_mod.RAW_DIR = settings.raw_dir
+        search_mod.WIKI_DIR = settings.wiki_dir
+        search_mod.INDEX_FILE = settings.index_file
+    try:
+        client = search_mod.get_llm_client()
+    except Exception:
+        raise HTTPException(503, detail="问答暂时不可用") from None
 
-    client = search_mod.get_llm_client()
+    async def events():
+        try:
+            async for event in search_stream_generator(req.query, client, search_mod):
+                yield event
+        except Exception:
+            yield 'data: {"type":"delta","text":"问答暂时不可用"}\n\n'
+            yield 'data: {"type":"done"}\n\n'
 
+    recheck_app_snapshot(settings.base_dir, snap)
     return StreamingResponse(
-        search_stream_generator(req.query, client, search_mod),
+        bound_stream(events(), snap),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",

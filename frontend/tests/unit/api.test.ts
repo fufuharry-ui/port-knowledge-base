@@ -2,6 +2,7 @@
  * tests/unit/api.test.ts — API 客户端层 TDD 测试
  * 验证 lib/api.ts 的所有方法
  */
+export {};
 
 // Mock global fetch
 const mockFetch = jest.fn();

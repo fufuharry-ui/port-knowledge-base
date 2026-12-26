@@ -7,6 +7,12 @@ import os
 from pathlib import Path
 from functools import lru_cache
 
+from fastapi import HTTPException
+
+from api.publish_binding import LOCAL, classify_v2_evidence, entries, present, require
+from api.publish_reader import PublishedSnapshotReader
+from api.runtime_guard import load_compile_runtime_config, redirected
+
 
 def _load_dot_env(env_file: Path):
     """手动解析 .env 文件，兼容无 python-dotenv 环境"""
@@ -52,10 +58,39 @@ class Settings:
         self.search_model: str = os.environ.get("SEARCH_MODEL", "qwen-plus")
         self.relate_model: str = os.environ.get("RELATE_MODEL", "qwen-plus")
 
-        # 确保必要目录存在
-        for d in [self.raw_dir, self.wiki_dir, self.originals_dir,
-                  self.ontology_dir, self.relations_dir]:
-            d.mkdir(parents=True, exist_ok=True)
+
+def verify_app_library_state(base_dir):
+    """Read-only admission. The legacy server never owns a recovery lease."""
+    try:
+        base = Path(base_dir)
+        cfg = load_compile_runtime_config(base)
+        ev = classify_v2_evidence(base, cfg)
+        if ev.mode == "v1":
+            require(not present(base / LOCAL))
+            return None
+        require(ev.mode == "v2_active" and not (ev.folders or ev.staging or ev.cleanup or ev.probes))
+        require(not redirected(cfg.upload_intake_dir) and not entries(cfg.upload_intake_dir))
+        snap = PublishedSnapshotReader(base, cfg).load()
+        require(not snap.busy)
+        return snap
+    except Exception:
+        raise HTTPException(503, detail={"code": "recovery_required"}) from None
+
+
+def recheck_app_snapshot(base_dir, snap):
+    current = verify_app_library_state(base_dir)
+    if (snap is None) != (current is None) or (snap and current.cache_scope != snap.cache_scope):
+        raise HTTPException(503, detail={"code": "recovery_required"})
+
+
+def checked_response(settings, snap, result):
+    recheck_app_snapshot(settings.base_dir, snap)
+    return result if snap else result.model_dump()
+
+
+def reject_legacy_write(settings):
+    verify_app_library_state(settings.base_dir)
+    raise HTTPException(409, detail={"code": "legacy_app_write_disabled"})
 
 
 @lru_cache(maxsize=1)

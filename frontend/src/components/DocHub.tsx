@@ -12,16 +12,43 @@
 import React from 'react';
 import Link from 'next/link';
 import { ArrowLeft, FileText, Tags, Link2, AlertTriangle, FileSearch } from 'lucide-react';
-import type { DocMeta } from '@/lib/api';
+import { jobPending, getCompileErrorMessage, type DocMeta, type DocJobReceipt, type DocVersionsResponse } from '@/lib/api';
 import { Card } from '@/components/ui/Card';
 import { Badge, STATUS_BADGE_VARIANT, STATUS_BADGE_LABEL } from '@/components/ui/Badge';
 import { cn } from '@/lib/utils';
 
-export interface RelatedDoc {
-    doc_id: string;
-    title?: string;
+interface Relation {
     type: string;
     confidence?: number;
+}
+
+export interface RelatedDoc extends Relation {
+    doc_id: string;
+    title?: string;
+    relations?: Relation[];
+}
+
+export function aggregateRelatedDocs(items: RelatedDoc[], currentDocId?: string): RelatedDoc[] {
+    const groups = new Map<string, { title: string; relations: Map<string, Relation> }>();
+    for (const item of items) {
+        const id = item.doc_id;
+        if (id === currentDocId) continue;
+        const group = groups.get(id) ?? { title: id, relations: new Map<string, Relation>() };
+        if (group.title === id && item.title?.trim()) group.title = item.title.trim();
+        for (const rel of item.relations?.length ? item.relations : [item]) {
+            const previous = group.relations.get(rel.type);
+            const confidence = Number.isFinite(rel.confidence) ? rel.confidence : undefined;
+            if (!previous || (confidence !== undefined
+                && (previous.confidence === undefined || confidence > previous.confidence))) {
+                group.relations.set(rel.type, { type: rel.type, confidence });
+            }
+        }
+        groups.set(id, group);
+    }
+    return [...groups].map(([doc_id, group]) => {
+        const relations = [...group.relations.values()];
+        return { doc_id, title: group.title, ...relations[0], relations };
+    });
 }
 
 export interface DocContradiction {
@@ -37,6 +64,16 @@ interface DocHubProps {
     relatedDocs: RelatedDoc[];
     contradictions: DocContradiction[];
     notFound?: boolean;
+    versions?: DocVersionsResponse | null;
+    versionsError?: string | null;
+    mismatch?: boolean;
+    graphMismatch?: boolean;
+    consistencyMismatch?: boolean;
+    effectiveJob?: DocJobReceipt | null;
+    writeBusy?: boolean;
+    message?: string | null;
+    onRetry?: () => void;
+    onReplace?: (file: File) => void;
 }
 
 const TYPE_LABEL: Record<string, string> = {
@@ -44,6 +81,7 @@ const TYPE_LABEL: Record<string, string> = {
     supplements: '补充关联',
     contradicts: '矛盾冲突',
     related_to: '相关',
+    relates_to: '相关',
 };
 
 function SectionTitle({ icon: Icon, children, tone }: {
@@ -62,7 +100,14 @@ function SectionTitle({ icon: Icon, children, tone }: {
     );
 }
 
-export default function DocHub({ doc, relatedDocs, contradictions, notFound }: DocHubProps) {
+function shortDate(value: unknown) {
+    return typeof value === 'string' && value.trim() ? value.slice(0, 10) : '';
+}
+
+export default function DocHub({
+    doc, relatedDocs, contradictions, notFound, versions, versionsError, mismatch,
+    graphMismatch, consistencyMismatch, effectiveJob, writeBusy, message, onRetry, onReplace,
+}: DocHubProps) {
     if (notFound) {
         return (
             <div className="mx-auto max-w-3xl px-6 py-20 text-center">
@@ -84,6 +129,7 @@ export default function DocHub({ doc, relatedDocs, contradictions, notFound }: D
     }
 
     const terms = (doc.ontology_terms ?? []).filter(t => t && t.length >= 2);
+    const neighbors = aggregateRelatedDocs(relatedDocs, doc.id);
     const status = doc.status ?? 'raw';
     // 矛盾里"另一方"的文档 id(去掉当前 doc)
     const otherInContradiction = (c: DocContradiction) =>
@@ -114,7 +160,12 @@ export default function DocHub({ doc, relatedDocs, contradictions, notFound }: D
                 <div className="mt-2 flex flex-wrap gap-4 text-xs text-ink-3">
                     <span className="font-mono">{doc.id}</span>
                     {doc.char_count ? <span>{doc.char_count.toLocaleString('zh-CN')} 字</span> : null}
-                    {doc.ingested_at ? <span>{doc.ingested_at.slice(0, 10)}</span> : null}
+                    {shortDate(doc.ingested_at) && <span>{shortDate(doc.ingested_at)}</span>}
+                    {doc.doc_version_id && <>
+                        <span>生效版 {doc.doc_version_id}{doc.compile_id && ' · ' + doc.compile_id}</span>
+                        <span>{doc.searchable ? '可检索' : '暂不可检索'}</span>
+                        <span>未审阅 · 尚未进入审批流程</span>
+                    </>}
                 </div>
                 {doc.abstract_short && (
                     <p className="mt-4 border-t border-line pt-4 text-sm leading-7 text-ink-2">
@@ -122,6 +173,67 @@ export default function DocHub({ doc, relatedDocs, contradictions, notFound }: D
                     </p>
                 )}
             </Card>
+
+            {mismatch && (
+                <div role="alert" className="mb-4 rounded-md bg-warning-soft p-3 text-sm text-warning-ink">
+                    知识库已更新，已隐藏与当前文档版本不一致的内容。
+                    <button type="button" className="ml-2 underline" onClick={onRetry}>重试</button>
+                </div>
+            )}
+            {(doc.generation_id || versionsError) && (
+                <Card className="mb-4 p-5">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                        <h2 className="text-sm font-semibold">版本历史</h2>
+                        <button type="button" onClick={onRetry} className="text-xs text-accent">刷新详情</button>
+                    </div>
+                    {jobPending(effectiveJob) && (
+                        <p role="status" className="mt-3 text-sm text-warning-ink">
+                            {effectiveJob?.state === 'ROLLBACKING' ? '正在回滚' : '任务处理中'}
+                            {effectiveJob?.target_doc_version_id && ' · ' + effectiveJob.target_doc_version_id}，当前版本保持可用
+                        </p>
+                    )}
+                    {(message || effectiveJob?.state === 'ROLLED_BACK') && (
+                        <p role="status" className="mt-3 text-sm text-danger-ink">
+                            {message || getCompileErrorMessage(effectiveJob?.error_code)}
+                        </p>
+                    )}
+                    {versionsError && (
+                        <p role="alert" className="mt-3 text-sm text-danger-ink">
+                            {versionsError}
+                            <button type="button" className="ml-2 underline" onClick={onRetry}>重试版本历史</button>
+                        </p>
+                    )}
+                    {versions && <ol className="mt-3 divide-y divide-line">
+                        {versions.versions.map(v => (
+                            <li key={v.doc_version_id} className="flex flex-wrap items-center gap-3 py-3 text-sm">
+                                <Badge variant={v.is_current ? 'accent' : 'neutral'}>{v.doc_version_id}</Badge>
+                                <span className="min-w-0 flex-1 break-words">{v.title}</span>
+                                {v.is_current && <span className="text-xs text-accent">当前生效</span>}
+                                <span className="text-xs text-ink-3">
+                                    {[v.compile_id, '首次生效 ' + v.first_generation_id, shortDate(v.ingested_at), v.original_present ? '原件已留存' : '无原件']
+                                        .filter(Boolean).join(' · ')}
+                                </span>
+                            </li>
+                        ))}
+                    </ol>}
+                    {doc.generation_id && (
+                        <div className="mt-3 border-t border-line pt-4">
+                            <label className="inline-flex cursor-pointer items-center rounded-md bg-accent px-3 py-2 text-sm text-white focus-within:ring-2 has-disabled:cursor-not-allowed has-disabled:opacity-50">
+                                上传新版本
+                                <input aria-label="上传新版本" className="sr-only" type="file"
+                                    disabled={!versions || !onReplace || writeBusy}
+                                    accept=".pdf,.docx,.doc,.md,.markdown,.txt,.html,.htm"
+                                    onChange={event => {
+                                        const file = event.currentTarget.files?.[0];
+                                        event.currentTarget.value = '';
+                                        if (file) onReplace?.(file);
+                                    }} />
+                            </label>
+                            <span className="ml-3 text-xs text-ink-3">新原件编译并发布后生效，旧版本保留。</span>
+                        </div>
+                    )}
+                </Card>
+            )}
 
             {/* 实体面板:chip → 实体图谱页(预填 term,打通穿梭) */}
             <Card className="mb-4 p-5">
@@ -146,9 +258,9 @@ export default function DocHub({ doc, relatedDocs, contradictions, notFound }: D
             {/* 关联文档面板 */}
             <Card className="mb-4 p-5">
                 <SectionTitle icon={Link2}>关联文档</SectionTitle>
-                {relatedDocs.length > 0 ? (
+                {graphMismatch ? <p className="text-xs text-ink-3">关联文档待同步</p> : neighbors.length > 0 ? (
                     <div className="flex flex-col gap-2">
-                        {relatedDocs.map(rd => (
+                        {neighbors.map(rd => (
                             <Link
                                 key={rd.doc_id}
                                 href={`/wiki/${rd.doc_id}`}
@@ -158,9 +270,14 @@ export default function DocHub({ doc, relatedDocs, contradictions, notFound }: D
                                 <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-ink">
                                     {rd.title || rd.doc_id}
                                 </span>
-                                <span className="shrink-0 rounded-full bg-subtle px-2 py-0.5 font-mono text-[10px] text-ink-2">
-                                    {TYPE_LABEL[rd.type] || rd.type}
-                                    {rd.confidence ? ` · ${(rd.confidence * 100).toFixed(0)}%` : ''}
+                                <span className="flex max-w-[65%] flex-wrap justify-end gap-1">
+                                    {rd.relations?.map(rel => (
+                                        <span key={`${rd.doc_id}:${rel.type}`}
+                                            className="rounded-full bg-subtle px-2 py-0.5 font-mono text-[10px] text-ink-2">
+                                            {TYPE_LABEL[rel.type] || rel.type}
+                                            {rel.confidence !== undefined ? ` · ${(rel.confidence * 100).toFixed(0)}%` : ''}
+                                        </span>
+                                    ))}
                                 </span>
                             </Link>
                         ))}
@@ -171,6 +288,7 @@ export default function DocHub({ doc, relatedDocs, contradictions, notFound }: D
             </Card>
 
             {/* 矛盾面板 */}
+            {consistencyMismatch && <p className="text-xs text-ink-3">矛盾报告待同步</p>}
             {contradictions.length > 0 && (
                 <Card className="border-danger/25 p-5">
                     <SectionTitle icon={AlertTriangle} tone="danger">涉及的矛盾</SectionTitle>

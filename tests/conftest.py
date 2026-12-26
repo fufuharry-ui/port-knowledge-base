@@ -142,3 +142,203 @@ def patch_consistency_paths(project_dir, monkeypatch):
 @pytest.fixture()
 def mock_llm_client():
     return MagicMock()
+
+
+@pytest.fixture(autouse=True)
+def isolate_audit_paths(tmp_path, monkeypatch):
+    """Default paths for API, CLI hints and runtime snapshots stay inside each test."""
+    import scripts.consistency as mod
+    import scripts.logger as logger
+
+    for name, relative in {
+        "BASE_DIR": ".", "WIKI_DIR": "wiki", "RAW_DIR": "raw", "META_DIR": "meta",
+        "INDEX_FILE": "wiki/index.yaml", "CONSISTENCY_DIR": "meta/consistency",
+        "CONTRADICTIONS_FILE": "meta/consistency/contradictions.yaml",
+    }.items():
+        monkeypatch.setattr(mod, name, tmp_path / relative)
+    monkeypatch.setattr(logger, "global_logger", logger.ActivityLogger(tmp_path))
+
+
+@pytest.fixture
+def audit_case(tmp_path, monkeypatch):
+    """A star graph with real evidence on disk and a controlled provider boundary."""
+    import json
+    from types import SimpleNamespace
+    import scripts.consistency as mod
+
+    monkeypatch.setenv("RELATE_MODEL", "m")
+    kg = tmp_path / "meta/relations/knowledge_graph.yaml"
+    index = tmp_path / "wiki/index.yaml"
+    raw = tmp_path / "raw"
+    for directory in (kg.parent, index.parent, raw, tmp_path / "meta/ontology"):
+        directory.mkdir(parents=True, exist_ok=True)
+
+    def seed(n=2):
+        ids = ["doc_" + chr(65+i) for i in range(n+1)]
+        index.write_text(yaml.safe_dump({"documents": [
+            dict(id=d, abstract_short=d + " short") for d in ids]}), encoding="utf-8")
+        kg.write_text(yaml.safe_dump({"edges": [
+            dict(source=ids[0], target=d, type="same_topic") for d in ids[1:]]}))
+        for d in ids:
+            (raw / f"{d}.txt").write_text(d * 500)
+        return ids
+
+    def row(b="B", conflict=True):
+        return dict(doc_a="doc_A", doc_b="doc_" + b, has_conflict=conflict,
+                    conflict_point="latency" if conflict else "",
+                    reasoning_chain="10 vs 20" if conflict else "", confidence=0.9)
+
+    def response(*rows):
+        result = MagicMock()
+        result.choices[0].message.content = json.dumps({"results": rows})
+        return result
+
+    def provider(*batches):
+        fake = MagicMock()
+        fake.chat.completions.create.side_effect = list(batches)
+        return fake
+
+    def run(*rows, **options):
+        return mod.run_consistency_check(provider(response(*rows)), "m", **options)
+
+    seed()
+    return SimpleNamespace(mod=mod, seed=seed, index=index, kg=kg, raw=raw, row=row, run=run,
+                           snapshots=tmp_path / ".runtime/consistency-snapshots",
+                           main=mod.CONTRADICTIONS_FILE, provider=provider, response=response)
+
+
+def _serve_browser_fixture():
+    """Local test child. Real ASGI lifespan and files, no test routes or production switches."""
+    import json
+    import re
+    import tempfile
+    import threading
+    from types import SimpleNamespace as NS
+    import uvicorn
+
+    root = Path.cwd().resolve()
+    if (root.parent != Path(tempfile.gettempdir()).resolve()
+            or not root.name.startswith("rf05-p6-") or not (root / "scenario.json").is_file()):
+        raise RuntimeError("Requires an isolated browser fixture")
+    _ensure_scripts_importable()
+    if (Path(__file__).resolve().parents[1] / ".env").exists():
+        raise RuntimeError("Offline only")
+    for key in list(os.environ):
+        if key.endswith(("_API_KEY", "_MODEL", "_BASE_URL")):
+            os.environ.pop(key)
+    os.environ.update(HTTP_PROXY="http://127.0.0.1:9", HTTPS_PROXY="http://127.0.0.1:9",
+                      ALL_PROXY="http://127.0.0.1:9", NO_PROXY="localhost,127.0.0.1")
+
+    def local_only(event, args):
+        if event == "socket.connect" and args[1][0] not in ("127.0.0.1", "::1"):
+            raise RuntimeError("External connections disabled")
+
+    sys.addaudithook(local_only)
+    import api.main as api
+    import scripts.consistency as audit
+    import scripts.logger as logger
+    import scripts.search as search
+
+    def scenario():
+        return json.loads((root / "scenario.json").read_text(encoding="utf-8"))
+
+    for mod in (api, search):
+        mod.BASE_DIR = root
+        mod.WIKI_DIR, mod.RAW_DIR = root / "wiki", root / "raw"
+        mod.INDEX_FILE = root / "wiki/index.yaml"
+    api.META_DIR, api.ORIGINALS_DIR = root / "meta", root / "originals"
+    search.GLOBAL_ONTOLOGY_FILE = root / "meta/ontology/global_ontology.yaml"
+    # The default is intentionally empty. Every endpoint must resolve the runtime store.
+    audit.BASE_DIR = root / "unused"
+    for folder in ("wiki", "raw", "meta/relations", "meta/ontology", "originals"):
+        (root / folder).mkdir(parents=True, exist_ok=True)
+    logger.global_logger = logger.ActivityLogger(root / "wiki")
+    ids = ["doc_" + b for b in scenario()["ids"]]
+    if not api.INDEX_FILE.exists():
+        docs = [dict(id=i, title="资料" + i[-1], abstract_short="latency " + i) for i in ids]
+        api.INDEX_FILE.write_text(yaml.safe_dump(dict(documents=docs)), encoding="utf-8")
+        (root / "meta/relations/knowledge_graph.yaml").write_text(yaml.safe_dump(dict(edges=[
+            dict(source=ids[0], target=i, type="same_topic") for i in ids[1:]])), encoding="utf-8")
+        for i in ids:
+            (root / "raw" / (i + ".txt")).write_text(i * 500, encoding="utf-8")
+
+    def create(**kw):
+        if kw.get("stream"):
+            return iter([NS(choices=[NS(delta=NS(content="LOCAL_ANSWER"))])])
+        if kw["messages"][0]["content"] == search.SCORE_SYSTEM:
+            payload = dict(scores=[dict(doc_id=i, score=1) for i in ids])
+        else:
+            config = scenario()
+            pairs = re.findall(r"doc_a=(doc_\w+) doc_b=(doc_\w+)", kw["messages"][1]["content"])
+            assert kw["messages"][0]["content"] == audit.BATCH_CONTRADICTION_SYSTEM and pairs
+            with (root / "calls.jsonl").open("a", encoding="utf-8") as calls:
+                print(json.dumps(pairs), file=calls)
+            if config.get("fatal") and pairs[0][1] == "doc_G":
+                error = RuntimeError("offline provider")
+                error.status_code = config["fatal"]
+                raise error
+            if config.get("outage"):
+                raise TimeoutError()
+            rows = []
+            for a, b in pairs:
+                if b[-1] in config.get("omit", ""):
+                    continue
+                hit = b[-1] in config.get("hits", "")
+                rows.append(dict(doc_a=a, doc_b=b, has_conflict=hit, confidence=0.9,
+                                 conflict_point="CONFLICT_A" + b[-1] if hit else "",
+                                 reasoning_chain="10 vs 20" if hit else ""))
+            payload = dict(results=rows)
+        return NS(choices=[NS(message=NS(content=json.dumps(payload)))])
+
+    api.get_llm_client = lambda: NS(chat=NS(completions=NS(create=create)))
+    state = root / ".runtime/consistency-snapshots/published_state.yaml"
+    write, read_bytes, read_text = audit.durable_write_yaml, Path.read_bytes, Path.read_text
+    verify_fault = False
+
+    def fault(path, data, **kwargs):
+        nonlocal verify_fault
+        write(path, data, **kwargs)
+        if path == state:
+            phase = scenario().get("fault")
+            if phase == "after_state":
+                raise OSError("simulated after_state")
+            verify_fault = phase == "verify"
+
+    def check_access(path):
+        if path == root / "raw/doc_B.txt" and scenario().get("deny"):
+            raise PermissionError("temporary evidence denial")
+
+    def read(path):
+        nonlocal verify_fault
+        if verify_fault and path == state:
+            verify_fault = False
+            raise OSError("simulated confirmation read failure")
+        check_access(path)
+        return read_bytes(path)
+
+    def text(path, *args, **kwargs):
+        check_access(path)
+        return read_text(path, *args, **kwargs)
+
+    audit.durable_write_yaml = fault
+    Path.read_bytes, Path.read_text = read, text
+
+    class Server(uvicorn.Server):
+        async def startup(self, sockets=None):
+            await super().startup(sockets)
+            if self.started:
+                print("P6_READY", flush=True)
+
+    server = Server(uvicorn.Config(api.create_app(root), host="127.0.0.1", port=8000,
+                                   lifespan="on", log_level="warning"))
+
+    def watch_parent():
+        sys.stdin.buffer.read()
+        server.should_exit = True
+
+    threading.Thread(target=watch_parent, daemon=True).start()
+    server.run()
+
+
+if __name__ == "__main__":
+    _serve_browser_fixture()

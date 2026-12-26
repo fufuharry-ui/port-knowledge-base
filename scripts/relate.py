@@ -16,6 +16,15 @@ from datetime import datetime, timezone, timedelta
 from pathlib import Path
 import yaml
 
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from api.publish_binding import guard_writer
+
+if __package__:
+    from .model_errors import is_quota_error
+else:  # python scripts/relate.py <doc_id>
+    from model_errors import is_quota_error
+
 BASE_DIR = Path(__file__).parent.parent
 WIKI_DIR = BASE_DIR / "wiki"
 RELATIONS_DIR = BASE_DIR / "meta" / "relations"
@@ -42,7 +51,9 @@ def _load_env():
         for line in env_file.read_text(encoding="utf-8").splitlines():
             if "=" in line and not line.startswith("#"):
                 k, v = line.split("=", 1)
-                os.environ.setdefault(k.strip(), v.strip())
+                if k.strip() in {"OPENAI_API_KEY", "OPENAI_BASE_URL", "COMPILE_MODEL",
+                                  "RELATE_MODEL", "ONTOLOGY_MODEL", "RELATE_ENABLE_THINKING"}:
+                    os.environ.setdefault(k.strip(), v.strip())
 
 
 def get_llm_client():
@@ -52,10 +63,11 @@ def get_llm_client():
     if not api_key:
         raise RuntimeError("未找到 OPENAI_API_KEY，请在 .env 中配置。")
     base_url = os.environ.get("OPENAI_BASE_URL")
-    return OpenAI(api_key=api_key, **({"base_url": base_url} if base_url else {}))
+    return OpenAI(api_key=api_key, base_url=base_url, max_retries=0)
 
 
 def llm_call(client, model, system, user, retries=3):
+    thinking = os.environ.get("RELATE_ENABLE_THINKING", "false").strip().lower() == "true"
     for attempt in range(retries):
         try:
             resp = client.chat.completions.create(
@@ -64,10 +76,11 @@ def llm_call(client, model, system, user, retries=3):
                 messages=[{"role": "system", "content": system},
                            {"role": "user", "content": user}],
                 temperature=0.1,
+                extra_body={"enable_thinking": thinking},
             )
             return json.loads(resp.choices[0].message.content)
         except Exception as e:
-            if attempt == retries - 1:
+            if is_quota_error(e) or attempt == retries - 1:
                 raise
             time.sleep(5 * (attempt + 1))
 
@@ -93,9 +106,11 @@ RELATE_SYSTEM = """你是一个知识图谱工程师，识别文档间的语义�
 输出严格 JSON: {"relations": [{"target_doc_id": "...", "type": "...", "confidence": 0.85, "evidence": "..."}]}"""
 
 
-def detect_relations(doc_id, client, model):
-    index = load_index()
-    summary = load_summary(doc_id)
+def detect_relations(doc_id, client, model, *, index=None, summary=None):
+    if index is None:
+        index = load_index()
+    if summary is None:
+        summary = load_summary(doc_id)
     if not summary:
         return []
 
@@ -104,6 +119,8 @@ def detect_relations(doc_id, client, model):
         return []
 
     max_compare = int(os.environ.get("RELATE_MAX_COMPARE", "50"))
+    if max_compare <= 0:
+        return []
     new_terms = set(summary.get("writing_style", {}).get("key_terminology", {}).keys())
 
     def overlap(d):
@@ -127,6 +144,10 @@ def detect_relations(doc_id, client, model):
     seen = set()
     relations = []
     for r in result.get("relations", []):
+        if "pkb_v2" in sys._xoptions:
+            score = r.get("confidence")
+            if type(score) not in (int, float) or not 0 <= score <= 1:
+                raise ValueError("invalid_confidence")
         t = r.get("target_doc_id", "")
         if (t in valid_ids and r.get("type") in RELATION_TYPES
                 and float(r.get("confidence", 0)) >= CONFIDENCE_THRESHOLD
@@ -136,6 +157,7 @@ def detect_relations(doc_id, client, model):
     return relations
 
 
+@guard_writer
 def write_relations(doc_id, relations):
     RELATIONS_DIR.mkdir(parents=True, exist_ok=True)
     out = {"doc_id": doc_id, "detected_at": datetime.now(TZ_CST).isoformat(),
@@ -145,6 +167,7 @@ def write_relations(doc_id, relations):
     print(f"  [OK] 关系写入完成 ({len(relations)} 条)")
 
 
+@guard_writer
 def update_kg(doc_id, relations):
     kg = {"edges": []}
     if KG_FILE.exists():
@@ -174,19 +197,24 @@ ENTITY_SYSTEM = """你是一个领域本体工程师，识别**同一文档内�
 严格 JSON: {"relations": [{"source": "术语A", "target": "术语B", "type": "depends_on", "confidence": 0.85, "evidence": "证据(30字内)"}]}"""
 
 
-def extract_entity_relations(doc_id, client, model):
+@guard_writer
+def extract_entity_relations(doc_id, client, model, *, index=None, summary=None):
     """抽取某文档术语间的实体级关系,合并写入 entity_relations.yaml。"""
-    summary = load_summary(doc_id)
+    if summary is None:
+        summary = load_summary(doc_id)
     if not summary:
         return []
-    index = load_index()
+    if index is None:
+        index = load_index()
     # 取该文档的本体术语(从 index 条目)
     terms = []
     for d in index.get("documents", []):
         if d["id"] == doc_id:
-            terms = d.get("ontology_terms", [])
+            terms = list(dict.fromkeys(d.get("ontology_terms", [])))
             break
     if len(terms) < 2:
+        if ENTITY_RELATIONS_FILE.exists():
+            _merge_entity_relations(doc_id, [])
         return []  # 不足两个术语,无关系可抽
 
     user = (
@@ -201,6 +229,10 @@ def extract_entity_relations(doc_id, client, model):
     seen = set()
     relations = []
     for r in result.get("relations", []):
+        if "pkb_v2" in sys._xoptions:
+            score = r.get("confidence")
+            if type(score) not in (int, float) or not 0 <= score <= 1:
+                raise ValueError("invalid_confidence")
         s, t = r.get("source"), r.get("target")
         key = tuple(sorted([s, t]))
         if (s in valid_terms and t in valid_terms
@@ -220,6 +252,7 @@ def extract_entity_relations(doc_id, client, model):
     return relations
 
 
+@guard_writer
 def _merge_entity_relations(doc_id, relations):
     """合并到全局 entity_relations.yaml(先移除该 doc 的旧边)。"""
     ONTOLOGY_DIR.mkdir(parents=True, exist_ok=True)
@@ -253,6 +286,21 @@ def recommend(doc_id):
         print(f"  │   └─ {r.get('evidence','')}")
 
 
+@guard_writer
+def relate_doc(doc_id, client, model, *, index=None, summary=None):
+    """Run both kinds of relation detection using one document/index snapshot."""
+    print(f"\n[RELATE] {doc_id}")
+    if index is None:
+        index = load_index()
+    if summary is None:
+        summary = load_summary(doc_id)
+    rels = detect_relations(doc_id, client, model, index=index, summary=summary)
+    write_relations(doc_id, rels)
+    update_kg(doc_id, rels)
+    extract_entity_relations(doc_id, client, model, index=index, summary=summary)
+
+
+@guard_writer
 def main():
     if len(sys.argv) < 2:
         print("用法: python scripts/relate.py <doc_id>")
@@ -274,12 +322,7 @@ def main():
     client = get_llm_client()
 
     for doc_id in targets:
-        print(f"\n[RELATE] {doc_id}")
-        rels = detect_relations(doc_id, client, model)
-        write_relations(doc_id, rels)
-        update_kg(doc_id, rels)
-        # Big-Loop #2: 实体级关系抽取
-        extract_entity_relations(doc_id, client, model)
+        relate_doc(doc_id, client, model)
     print("\n✅ 关系检测完成")
 
 

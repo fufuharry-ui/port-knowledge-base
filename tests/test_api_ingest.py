@@ -56,87 +56,46 @@ def client(tmp_path, monkeypatch):
 # ═══════════════════════════════════════════════════════════════════════════════
 
 class TestUploadEndpoint:
-    """POST /api/v1/upload 文件上传端点"""
+    """The retired endpoint must reject before parsing, dedup or scheduling."""
 
-    def test_upload_txt_returns_doc_id(self, client):
-        """上传有效 .txt 文件，响应 200 且包含 doc_id"""
-        test_client, tmp_path = client
-        file_content = b"This is a test document about port automation."
-        with patch("app.routers.ingest.ingest_file") as mock_ingest, \
-             patch("app.routers.ingest.BackgroundTasks.add_task"):
-            mock_ingest.return_value = {
-                "doc_id": "doc_20260405_001",
-                "title": "test.txt",
-                "status": "raw",
-                "char_count": len(file_content),
-            }
-            response = test_client.post(
-                "/api/v1/upload",
-                files={"file": ("test.txt", io.BytesIO(file_content), "text/plain")},
-            )
-        assert response.status_code == 200
-        data = response.json()
-        assert "doc_id" in data
-        assert data["doc_id"].startswith("doc_")
+    @staticmethod
+    def denied(client, name, content, mime="text/plain"):
+        from test_publish_locks_and_binding import snapshot
 
-    def test_upload_md_file_accepted(self, client):
-        """上传 .md 文件应被接受"""
-        test_client, tmp_path = client
-        content = b"# Test\nport automation content"
-        with patch("app.routers.ingest.ingest_file") as mock_ingest:
-            mock_ingest.return_value = {
-                "doc_id": "doc_20260405_002",
-                "title": "test.md",
-                "status": "raw",
-                "char_count": len(content),
-            }
-            response = test_client.post(
-                "/api/v1/upload",
-                files={"file": ("test.md", io.BytesIO(content), "text/markdown")},
-            )
-        assert response.status_code == 200
+        tc, base = client
+        before = snapshot(base)
+        with patch("starlette.requests.Request.form", side_effect=AssertionError("parsed")), \
+             patch("fastapi.BackgroundTasks.add_task") as schedule, \
+             patch("scripts.ingest.ingest_file") as ingest:
+            response = tc.post("/api/v1/upload", files={"file": (name, io.BytesIO(content), mime)})
+        assert response.status_code == 409
+        assert response.json() == {"detail": {"code": "legacy_app_write_disabled"}}
+        assert snapshot(base) == before
+        schedule.assert_not_called()
+        ingest.assert_not_called()
 
-    def test_upload_unsupported_format_rejected(self, client):
-        """上传不支持的格式（.exe）应返回 422"""
-        test_client, tmp_path = client
-        response = test_client.post(
-            "/api/v1/upload",
-            files={"file": ("malware.exe", io.BytesIO(b"\x00\x01"), "application/octet-stream")},
-        )
-        assert response.status_code == 422
+    def test_upload_txt_disabled(self, client):
+        self.denied(client, "test.txt", b"This is a test document about port automation.")
 
-    def test_upload_duplicate_returns_skipped(self, client):
-        """重复文件（ingest_file 返回 None）应返回 skipped=true"""
-        test_client, tmp_path = client
-        with patch("app.routers.ingest.ingest_file", return_value=None):
-            response = test_client.post(
-                "/api/v1/upload",
-                files={"file": ("dup.txt", io.BytesIO(b"same content"), "text/plain")},
-            )
-        assert response.status_code == 200
-        data = response.json()
-        assert data.get("skipped") is True
+    def test_upload_md_disabled(self, client):
+        self.denied(client, "test.md", b"# Test\nport automation content", "text/markdown")
 
-    def test_upload_triggers_background_compile(self, client):
-        """上传成功后应触发后台编译任务"""
-        test_client, tmp_path = client
-        with patch("app.routers.ingest.ingest_file") as mock_ingest, \
-             patch("app.routers.ingest.compile_then_relate") as mock_bg:
-            mock_ingest.return_value = {
-                "doc_id": "doc_20260405_003",
-                "title": "bg_test.txt",
-                "status": "raw",
-                "char_count": 100,
-            }
-            response = test_client.post(
-                "/api/v1/upload",
-                files={"file": ("bg_test.txt", io.BytesIO(b"content"), "text/plain")},
-            )
-        assert response.status_code == 200
-        # BackgroundTasks 会被注册，不需要验证 mock_bg 被直接调用
-        # 验证响应中 status 为 raw（表明异步处理中）
-        data = response.json()
-        assert data.get("status") in ("raw", "compiling")
+    def test_upload_disabled_before_format_validation(self, client):
+        self.denied(client, "malware.exe", b"\x00\x01", "application/octet-stream")
+
+    def test_duplicate_never_skips_write_gate(self, client):
+        content = b"same content"
+        import hashlib
+        index = client[1] / "wiki/index.yaml"
+        index.write_text(yaml.safe_dump({"documents": [
+            {"id": "dup", "file_hash": "sha256:" + hashlib.sha256(content).hexdigest()}
+        ]}), encoding="utf8")
+        self.denied(client, "dup.txt", content)
+
+    def test_upload_cannot_trigger_background_compile(self, client):
+        with patch("app.utils.background.compile_then_relate") as background:
+            self.denied(client, "bg_test.txt", b"content")
+        background.assert_not_called()
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

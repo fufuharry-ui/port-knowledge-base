@@ -19,6 +19,10 @@ if _ROOT not in sys.path:
 
 import yaml
 
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from api.publish_binding import guard_writer
+
 BASE_DIR = Path(__file__).parent.parent
 ONTOLOGY_DIR = BASE_DIR / "meta" / "ontology"
 GLOBAL_ONTOLOGY_FILE = ONTOLOGY_DIR / "global_ontology.yaml"
@@ -43,6 +47,7 @@ def count_top_roots(tree):
     return len(tree)
 
 
+@guard_writer
 def main():
     dry_run = "--dry-run" in sys.argv
 

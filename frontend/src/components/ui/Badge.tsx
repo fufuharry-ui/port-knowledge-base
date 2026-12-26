@@ -24,6 +24,8 @@ const badgeVariants = cva(
 export const STATUS_BADGE_VARIANT = {
     compiled: 'compiled',
     raw: 'raw',
+    legacy_raw: 'raw',
+    legacy_error: 'error',
     compiling: 'compiling',
     error: 'error',
 } as const;
@@ -31,6 +33,8 @@ export const STATUS_BADGE_VARIANT = {
 export const STATUS_BADGE_LABEL = {
     compiled: '已编译',
     raw: '待编译',
+    legacy_raw: '待编译',
+    legacy_error: '历史异常',
     compiling: '编译中',
     error: '编译失败',
 } as const;

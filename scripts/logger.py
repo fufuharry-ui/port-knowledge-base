@@ -1,30 +1,37 @@
-import os
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime
 from pathlib import Path
+
+
+_log_directory = ContextVar("log_directory", default=None)
+
+
+@contextmanager
+def bind_log_directory(path):
+    token = _log_directory.set(Path(path))
+    try:
+        yield
+    finally:
+        _log_directory.reset(token)
+
 
 class ActivityLogger:
     def __init__(self, base_dir="wiki"):
         self.base_dir = Path(base_dir)
         self.log_file = self.base_dir / "log.md"
-        
-        # Ensure wiki directory exists
-        if not self.base_dir.exists():
-            self.base_dir.mkdir(parents=True, exist_ok=True)
-            
+
     def log(self, action: str, target: str, details: str = "") -> None:
-        """
-        Logs an action in append-only mode.
-        Format: ## [YYYY-MM-DD HH:MM:SS] {action} | {target}
-        """
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         entry = f"## [{now}] {action} | {target}\n"
         if details:
             entry += f"{details}\n"
-        entry += "\n"
-        
-        # Append to log file
-        with open(self.log_file, "a", encoding="utf-8") as f:
-            f.write(entry)
+        directory = _log_directory.get() if self is _DEFAULT_GLOBAL_LOGGER else None
+        path = directory / "log.md" if directory is not None else self.log_file
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(entry + "\n")
 
-# Global singleton logger
-global_logger = ActivityLogger()
+
+_DEFAULT_GLOBAL_LOGGER = ActivityLogger()
+global_logger = _DEFAULT_GLOBAL_LOGGER

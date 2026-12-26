@@ -12,14 +12,35 @@ scripts/search.py — 渐进式三层检索脚本
 
 import json
 import logging
+import math
+from collections import Counter
+from contextlib import nullcontext
 import os
 import re
 import sys
 import time
+import threading
 from datetime import timezone, timedelta
 from pathlib import Path
 
 import yaml
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from api.publish_reader import active_snapshot, check_output, snapshot_for, bind_snapshot
+from api.publish_binding import PublishError
+
+
+class CacheScopeConflict(PublishError):
+    pass
+
+
+_CACHE_LOCK = threading.Lock()
+
+if __package__:
+    from .model_errors import is_quota_error
+else:
+    from model_errors import is_quota_error
 
 BASE_DIR = Path(__file__).parent.parent
 RAW_DIR = BASE_DIR / "raw"
@@ -42,12 +63,14 @@ def get_llm_client():
         for line in env_file.read_text(encoding="utf-8").splitlines():
             if "=" in line and not line.startswith("#"):
                 k, v = line.split("=", 1)
-                os.environ.setdefault(k.strip(), v.strip())
+                if k.strip().upper() in {"OPENAI_API_KEY", "OPENAI_BASE_URL", "SEARCH_MODEL",
+                                        "SCORE_ENABLE_THINKING", "ANSWER_ENABLE_THINKING"}:
+                    os.environ.setdefault(k.strip(), v.strip())
     api_key = os.environ.get("OPENAI_API_KEY")
     if not api_key:
         raise RuntimeError("未找到 OPENAI_API_KEY，请在 .env 中配置。")
     base_url = os.environ.get("OPENAI_BASE_URL")
-    return OpenAI(api_key=api_key, **({"base_url": base_url} if base_url else {}))
+    return OpenAI(api_key=api_key, max_retries=0, **({"base_url": base_url} if base_url else {}))
 
 
 def llm_call_text(client, model, system, user, retries=3):
@@ -62,7 +85,7 @@ def llm_call_text(client, model, system, user, retries=3):
             )
             return resp.choices[0].message.content.strip()
         except Exception as e:
-            if attempt == retries - 1:
+            if is_quota_error(e) or attempt == retries - 1:
                 raise
             time.sleep(5 * (attempt + 1))
 
@@ -96,6 +119,8 @@ def llm_call_text_stream(client, model, system, user, retries=3, enable_thinking
                     yield content
             return  # 流式成功完成
         except Exception as e:
+            if is_quota_error(e):
+                raise
             last_err = e
             if attempt < retries - 1:
                 time.sleep(5 * (attempt + 1))
@@ -115,7 +140,7 @@ def llm_call_json(client, model, system, user, retries=3, enable_thinking=True):
             )
             return json.loads(resp.choices[0].message.content)
         except Exception as e:
-            if attempt == retries - 1:
+            if is_quota_error(e) or attempt == retries - 1:
                 raise
             time.sleep(5 * (attempt + 1))
 
@@ -173,9 +198,9 @@ class VectorEngine:
             from scripts.embedding_client import EmbeddingClient
             client = EmbeddingClient()
         self.client = client
+        self._doc_vecs: dict[str, list[float]] = {}
         
     def search(self, query: str) -> dict[str, float]:
-        import math
         def cosine_similarity(v1, v2):
             dot = sum(a * b for a, b in zip(v1, v2))
             mag1 = math.sqrt(sum(a * a for a in v1))
@@ -186,13 +211,16 @@ class VectorEngine:
         query_vec = self.client.get_embedding(query)
         scores = {}
         for doc in self.docs:
-            doc_vec = doc.get("embedding")
-            if not doc_vec:
-                text = doc.get("text", doc.get("abstract_short", ""))
-                if text:
-                    doc_vec = self.client.get_embedding(text)
+            doc_id = doc["id"]
+            if doc_id not in self._doc_vecs:
+                doc_vec = doc.get("embedding")
+                if not doc_vec:
+                    text = doc.get("text", doc.get("abstract_short", ""))
+                    doc_vec = self.client.get_embedding(text) if text else []
+                self._doc_vecs[doc_id] = doc_vec
+            doc_vec = self._doc_vecs[doc_id]
             if doc_vec:
-                scores[doc["id"]] = cosine_similarity(query_vec, doc_vec)
+                scores[doc_id] = cosine_similarity(query_vec, doc_vec)
         return scores
 
 
@@ -220,114 +248,166 @@ def reciprocal_rank_fusion(scores1: dict[str, float], scores2: dict[str, float],
     return fused
 
 
-def layer1_filter(query: str, index: dict, top_k: int = 20,
-                  ontology: dict | None = None) -> list[dict]:
-    """Layer 1：从全局索引中通过混合检索粗筛候选文档。
-    Only includes documents with either a BM25 hit or a meaningful vector score.
+_VALID_HISTORY_ROLES = frozenset({"user", "assistant"})
 
-    Big-Loop #1 新增(本体查询扩展):若传入 ontology(含 ontology_tree),
-    则把查询命中的本体术语的上位/兄弟词注入 BM25 加权,捞回"字面词 miss、
-    本体相关"的文档。ontology=None 时行为与旧版完全一致(向后兼容)。
 
-    E002: Embedding 是可选增强。VectorEngine 初始化或调用失败(未配置 Key、
-    请求异常等)时记录 warning 并降级为 BM25-only 检索,不向调用方抛出
-    Embedding 异常;Embedding 可用时混合检索(BM25+向量 RRF/向量召回)不变。
-    """
-    docs = index.get("documents", [])
-    if not docs:
-        return []
+def _iter_valid_history(history):
+    if not isinstance(history, list):
+        return
+    for turn in history:
+        if not isinstance(turn, dict):
+            continue
+        role, content = turn.get("role"), turn.get("content")
+        if (isinstance(role, str) and role in _VALID_HISTORY_ROLES
+                and isinstance(content, str) and content.strip()):
+            yield role, content.strip()
 
-    # 本体查询扩展(本体缺失/为空 → 空列表,降级纯 BM25)
-    expanded_query = query
-    if ontology:
+
+def _recent_user_history_query(query, history=None, *, max_turns=2, max_chars=160) -> str:
+    if not isinstance(query, str) or max_turns <= 0 or max_chars <= 0:
+        return ""
+    seen = {query.strip()}
+    prior = []
+    for role, content in reversed(list(_iter_valid_history(history))):
+        if role != "user" or content in seen:
+            continue
+        seen.add(content)
+        prior.append(content[:max_chars])
+        if len(prior) == max_turns:
+            break
+    return " ".join(prior)
+
+
+def build_retrieval_query(query, history=None, *, max_turns=2, max_chars=160) -> str:
+    if not isinstance(query, str) or not query.strip():
+        return query
+    prior = _recent_user_history_query(query, history, max_turns=max_turns, max_chars=max_chars)
+    return f"{query.strip()} {prior}" if prior else query
+
+
+def _normalize_layer2_history(history=None, *, max_turns=4, max_chars=200) -> tuple[tuple[str, str], ...]:
+    if max_turns <= 0 or max_chars <= 0:
+        return ()
+    recent = list(_iter_valid_history(history))[-max_turns:]
+    return tuple((role, content[:max_chars]) for role, content in recent)
+
+
+def _expand_query_terms(query, ontology):
+    if isinstance(ontology, dict) and ontology:
         try:
-            from scripts.ontology import (
-                expand_query_with_ontology, expand_query_with_entities,
-            )
+            from scripts.ontology import expand_query_with_ontology, expand_query_with_entities
             extra = expand_query_with_ontology(query, ontology.get("ontology_tree", []))
-            # Big-Loop #2: 合并实体邻居(术语→术语 语义关系)
-            entity_rels = ontology.get("entity_relations", []) if isinstance(ontology, dict) else []
-            extra += expand_query_with_entities(query, entity_rels)
-            # 去重保序
-            seen = set()
-            extra_terms = [t for t in extra if not (t in seen or seen.add(t))]
-            if extra_terms:
-                expanded_query = query + " " + " ".join(extra_terms)
+            extra += expand_query_with_entities(query, ontology.get("entity_relations", []))
+            if extra:
+                return query + " " + " ".join(dict.fromkeys(extra))
         except Exception:
-            # 扩展失败不应阻断检索
-            pass
+            pass  # Optional expansion must not block plain BM25.
+    return query
 
-    bm25 = BM25Engine(docs)
 
-    # BM25 用扩展后的查询;向量仍用原始查询(语义不稀释)。
-    # BM25 是基础检索,不在任何 try 内 — 其异常照常向调用方抛出。
-    bm25_scores = bm25.search(expanded_query)
-
-    # E002: Embedding 为可选增强。只捕获 Embedding 路径(构造+调用)异常;
-    # warning 只含异常类型名,不含 Key/Authorization/请求响应内容。
-    try:
-        vector_scores = VectorEngine(docs).search(query)
-    except Exception as exc:
-        logger.warning(
-            "Embedding 不可用,Layer 1 降级为 BM25 关键词检索 (%s)",
-            type(exc).__name__,
-        )
-        vector_scores = {}
-
-    # Embedding 不可用:直接按 BM25 原始分数降序,遵守 top_k;
-    # BM25 无命中返回空列表(不用空向量制造伪命中,不返回所有文档)。
-    if not vector_scores:
-        if not bm25_scores:
-            return []
-        id_to_doc = {d["id"]: d for d in docs}
-        ranked = sorted(bm25_scores.items(), key=lambda x: x[1], reverse=True)
-        return [id_to_doc[doc_id] for doc_id, _ in ranked[:top_k]]
-
-    # Only include docs that have at least a BM25 hit, or are in vector results
-    # (prevent all-zero embedding vectors from inflating unrelated docs)
-    candidate_ids = set(bm25_scores.keys()) | set(vector_scores.keys())
-    if not candidate_ids:
-        return []
-    
-    # Filter vector_scores to only docs that also had bm25 hits OR bm25 was non-empty
-    # If bm25 returned nothing, rely only on vector. If bm25 returned some, filter by that.
+def _rank_layer1_ids(bm25_scores, vector_scores, top_k):
+    """Preserve BM25 membership and stable ties. Vector-only hits need cosine > 0.5."""
     if bm25_scores:
-        # Filter vector contributions to only docs that had nonzero cosine
-        filtered_vector = {k: v for k, v in vector_scores.items() if v > 0.01}
-        fused_scores = reciprocal_rank_fusion(bm25_scores, filtered_vector, k=60)
-        # Only return docs that had BM25 hits (vector adds ranking boost, not new candidates)
-        final_ids = {doc_id for doc_id, _ in fused_scores.items() if doc_id in bm25_scores}
-    else:
-        # No BM25 hits at all — fall back to vector only with threshold
-        fused_scores = {k: v for k, v in vector_scores.items() if v > 0.5}
-        final_ids = set(fused_scores.keys())
-    
-    ranked_docs = sorted(
-        [(doc_id, fused_scores.get(doc_id, 0)) for doc_id in final_ids],
-        key=lambda x: x[1], reverse=True
-    )
-    
+        scores = bm25_scores
+        if vector_scores:
+            boost = {k: v for k, v in vector_scores.items() if v > 0.01}
+            scores = reciprocal_rank_fusion(bm25_scores, boost)
+        return sorted(bm25_scores, key=scores.get, reverse=True)[:top_k]
+    scores = {k: v for k, v in vector_scores.items() if v > 0.5}
+    return sorted(scores, key=scores.get, reverse=True)[:top_k]
+
+
+def _layer1_filter_with_history_ids(query, index, top_k=20, ontology=None, *,
+                                    history=None) -> tuple[list[dict], set[str]]:
+    docs = index.get("documents", [])
+    if not docs or top_k <= 0:
+        return [], set()
+    bm25 = BM25Engine(docs)
+    cur_bm25 = bm25.search(_expand_query_terms(query, ontology))
+    vec_engine = None
+    try:
+        vec_engine = VectorEngine(docs)
+        cur_vec = vec_engine.search(query)
+    except Exception as exc:
+        logger.warning("Embedding 不可用,Layer 1 降级为 BM25 关键词检索 (%s)", type(exc).__name__)
+        cur_vec = {}
+    vec_degraded = not cur_vec or all(v == 0.0 for v in cur_vec.values())
+    primary_ids = _rank_layer1_ids(cur_bm25, cur_vec, top_k)
+
+    hist_query = build_retrieval_query(query, history)
+    hist_ids = []
+    if hist_query != query:
+        hist_bm25 = bm25.search(_expand_query_terms(hist_query, ontology))
+        if hist_bm25:
+            hist_ids = _rank_layer1_ids(hist_bm25, cur_vec, len(docs))
+        elif not primary_ids and not vec_degraded and vec_engine is not None:
+            try:
+                hist_vec = vec_engine.search(hist_query)
+            except Exception as exc:
+                logger.warning("Embedding 历史查询不可用 (%s)", type(exc).__name__)
+                hist_vec = {}
+            hist_ids = _rank_layer1_ids({}, hist_vec, len(docs))
+
+    # Exclude the primary hits before truncation so even rank top_k + 1 is eligible.
+    primary = set(primary_ids)
+    new_hist_ids = [doc_id for doc_id in hist_ids if doc_id not in primary]
+    tail = []
+    if new_hist_ids and top_k > 1:
+        slots = top_k - len(primary_ids) if len(primary_ids) < top_k else min(5, max(1, top_k // 4))
+        tail = new_hist_ids[:slots]
+    final_ids = primary_ids[:top_k - len(tail)] + tail
     id_to_doc = {d["id"]: d for d in docs}
-    return [id_to_doc[doc_id] for doc_id, _ in ranked_docs[:top_k] if doc_id in id_to_doc]
+    return [id_to_doc[k] for k in final_ids if k in id_to_doc], set(tail)
+
+
+def layer1_filter(query: str, index: dict, top_k: int = 20,
+                  ontology: dict | None = None, *, history=None) -> list[dict]:
+    """当前问题优先，保留少量仅由历史召回的文档。"""
+    return _layer1_filter_with_history_ids(query, index, top_k, ontology, history=history)[0]
+
+
+def select_layer2_fallback(candidates, query, history=None, limit=3, ontology=None, *,
+                           history_doc_ids=None) -> list[dict]:
+    if not candidates or len(candidates) <= limit or limit <= 1:
+        return candidates[:limit]
+    head = candidates[:limit - 1]
+    head_ids = {doc["id"] for doc in head}
+    if history_doc_ids:
+        for doc in candidates:
+            if doc["id"] in history_doc_ids and doc["id"] not in head_ids:
+                return head + [doc]
+        return candidates[:limit]
+
+    prior = _recent_user_history_query(query, history)
+    if prior:
+        bm25 = BM25Engine(candidates)
+        scores = bm25.search(prior) or bm25.search(_expand_query_terms(prior, ontology))
+        eligible = (d for d in candidates if d["id"] in scores and d["id"] not in head_ids)
+        best = max(eligible, key=lambda d: scores[d["id"]], default=None)
+        if best is not None:
+            return head + [best]
+    return candidates[:limit]
 
 
 # ─── Layer 2：LLM 摘要相关性评分 ─────────────────────────────────────────────
 
 SCORE_SYSTEM = """你是一个文档相关性评估专家。
-对每个候选文档，基于其摘要评估与查询的相关性（0.0-1.0）。
+对每个候选文档，基于其摘要评估与当前查询的相关性（0.0-1.0）。
+结合最近对话解析代词和省略的追问。逐字复制候选的 doc_id，禁止用标题代替 doc_id。
 严格 JSON 输出: {"scores": [{"doc_id": "...", "score": 0.85, "reason": "简要说明"}]}"""
 
 
 # ─── Layer 2 结果缓存 (Big-Loop #5, ADR-17) ──────────────────────────────────
-# 进程级 LRU,key=(query, 候选 id 元组),TTL 60s。同查询短期复用,避免重复 LLM 评分。
-_LAYER2_CACHE: dict[tuple, tuple[float, list[dict]]] = {}
-_LAYER2_CACHE_TTL = 60.0  # 秒
-_LAYER2_CACHE_MAX = 64  # 最多缓存条目(防无界增长)
+# 缓存按文档 ID 归并的有效分数，命中后由本次候选顺序决定同分排序。
+_LAYER2_CACHE: dict[tuple, tuple[float, dict[str, float]]] = {}
+_LAYER2_CACHE_TTL = 60.0
+_LAYER2_CACHE_MAX = 64
 
 
 def _layer2_cache_reset():
     """清空缓存(测试用)。"""
-    _LAYER2_CACHE.clear()
+    with _CACHE_LOCK:
+        _LAYER2_CACHE.clear()
 
 
 def _layer2_cache_get(key):
@@ -351,12 +431,94 @@ def _layer2_cache_put(key, scores):
     _LAYER2_CACHE[key] = (time.time(), scores)
 
 
-def layer2_score(query: str, candidates: list[dict], client,
-                 model: str, top_k: int = 5) -> list[dict]:
-    """Layer 2：LLM 对候选摘要进行相关性评分。
+def _format_layer2_candidate(doc, snap):
+    """Use only candidate fields and the bound in-memory summary."""
+    def text(value):
+        return value if isinstance(value, str) else ""
 
-    Big-Loop #5: 结果按 (query, 候选 id 元组) 缓存 60s,同查询复用(ADR-17)。
-    """
+    doc_id = text(doc.get("id"))
+    summaries = getattr(snap, "summaries", None)
+    summary = summaries.get(doc_id) if isinstance(summaries, dict) else None
+    if not isinstance(summary, dict):
+        summary = {}
+    title = text(doc.get("title")) or doc_id
+    abstract = (text(doc.get("abstract_short")) or text(doc.get("abstract"))
+                or text(summary.get("abstract")) or text(doc.get("text")))
+    lines = [f"doc_id: {doc_id}", f"标题: {title}", f"摘要: {abstract}"]
+    terms = doc.get("ontology_terms")
+    if isinstance(terms, list):
+        labels = [text(t) for t in terms if text(t)]
+        if labels:
+            lines.append("术语: " + "、".join(labels))
+    sections = summary.get("sections", doc.get("sections"))
+    if isinstance(sections, list):
+        titles = [text(s.get("title")) for s in sections[:8] if isinstance(s, dict)]
+        if any(titles):
+            lines.append("章节: " + " | ".join(filter(None, titles)))
+    return "\n".join(lines)
+
+
+def _norm_label(s: str) -> str:
+    cur = s
+    while True:
+        nxt = cur.strip().strip("[]【】《》`\"'").strip()
+        if nxt == cur:
+            return cur
+        cur = nxt
+
+
+def _resolve_layer2_scores(candidates, scores):
+    cand_ids = {doc["id"] for doc in candidates}
+    titles = [(doc["title"], doc["id"]) for doc in candidates
+              if isinstance(doc.get("title"), str) and _norm_label(doc["title"])]
+    exact_counts = Counter(t for t, _ in titles)
+    norm_counts = Counter(_norm_label(t) for t, _ in titles)
+    all_exact_titles, all_norm_titles = set(exact_counts), set(norm_counts)
+    unique_exact_title_map = {t: doc_id for t, doc_id in titles
+                              if exact_counts[t] == 1 and t not in cand_ids}
+    unique_norm_title_map = {}
+    for title, doc_id in titles:
+        nt = _norm_label(title)
+        if norm_counts[nt] == 1 and nt not in cand_ids and nt not in all_exact_titles:
+            unique_norm_title_map[nt] = doc_id
+
+    resolved = {}
+    for item in scores:
+        if not isinstance(item, dict) or not isinstance(item.get("doc_id"), str):
+            continue
+        raw_score = item.get("score")
+        if isinstance(raw_score, bool):
+            continue
+        try:
+            val = float(raw_score)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if not math.isfinite(val) or not 0.0 <= val <= 1.0:
+            continue
+        raw = item["doc_id"].strip()
+        if not raw:
+            continue
+        if raw in cand_ids:
+            doc_id = raw
+        else:
+            cleaned = _norm_label(raw)
+            if not cleaned:
+                continue
+            if cleaned in cand_ids and raw not in all_exact_titles and cleaned not in all_norm_titles:
+                doc_id = cleaned
+            elif raw in unique_exact_title_map:
+                doc_id = unique_exact_title_map[raw]
+            elif raw not in all_exact_titles and cleaned in unique_norm_title_map:
+                doc_id = unique_norm_title_map[cleaned]
+            else:
+                continue
+        resolved[doc_id] = max(val, resolved.get(doc_id, 0.0))
+    return resolved
+
+
+def layer2_score(query: str, candidates: list[dict], client,
+                 model: str, top_k: int = 5, *, cache_scope=None, history=None) -> list[dict]:
+    """Layer 2：以同一份归一化历史构建评分提示和缓存键。"""
     if not candidates:
         return []
 
@@ -364,32 +526,56 @@ def layer2_score(query: str, candidates: list[dict], client,
     cand_key = tuple(sorted(d["id"] for d in candidates))
     cache_key = (query, cand_key)
 
-    scores = _layer2_cache_get(cache_key)
-    if scores is None:
-        # 构建候选摘要上下文
-        docs_text = "\n---\n".join(
-            f"doc_id: {d['id']}\n标题: {d.get('title','')}\n摘要: {d.get('abstract_short','')}"
-            for d in candidates
-        )
-        user_prompt = f"查询: {query}\n\n候选文档:\n{docs_text}"
-        # Big-Loop #5: Layer2 默认关思考(实测 4-5x 提速,Top 召回 3/3 一致,ADR-16 满足)。
-        # 操作侧可设 SCORE_ENABLE_THINKING=true 开回深度判断模式。
+    snap = active_snapshot()
+    if snap:
+        if cache_scope is not None and tuple(cache_scope) != snap.cache_scope:
+            raise CacheScopeConflict("cache_scope_conflict")
+        cache_scope = snap.cache_scope
+    if cache_scope is not None:
+        versions = []
+        for doc in candidates:
+            state = snap.documents.get(doc["id"], {}) if snap else doc
+            if not state.get("compile_id") or not state.get("doc_version_id") or any(
+                    doc.get(k, state[k]) != state[k] for k in ("doc_version_id", "compile_id")):
+                raise CacheScopeConflict("candidate_version_conflict")
+            versions.append((doc["id"], state["doc_version_id"], state["compile_id"]))
+        cache_key = (*cache_scope, query, tuple(sorted(versions)))
+    hist_key = _normalize_layer2_history(history)
+    if hist_key:
+        cache_key += ("history", hist_key)
+    with _CACHE_LOCK:
+        resolved_scores = _layer2_cache_get(cache_key)
+    if resolved_scores is None:
+        docs_text = "\n---\n".join(_format_layer2_candidate(doc, snap) for doc in candidates)
+        if hist_key:
+            turns = "\n".join(f"{role}: {content}" for role, content in hist_key)
+            prefix = f"最近对话上下文（仅用于解析代词/省略追问）\n{turns}\n\n当前查询: {query}"
+        else:
+            prefix = f"查询: {query}"
+        user_prompt = f"{prefix}\n\n候选文档:\n{docs_text}"
         score_thinking = os.environ.get("SCORE_ENABLE_THINKING", "false").lower() == "true"
         result = llm_call_json(client, model, SCORE_SYSTEM, user_prompt,
                                enable_thinking=score_thinking)
-        scores = result.get("scores", [])
-        _layer2_cache_put(cache_key, scores)
+        if not isinstance(result, dict) or not isinstance(result.get("scores"), list):
+            return []
+        scores = result["scores"]
+        resolved_scores = _resolve_layer2_scores(candidates, scores)
+        if scores and not resolved_scores:
+            return []
+        with _CACHE_LOCK:
+            _layer2_cache_put(cache_key, resolved_scores)
 
-    # 排序并筛选 Top-K(缓存的是原始 scores,top_k 在此应用)
-    scores_sorted = sorted(scores, key=lambda x: x.get("score", 0), reverse=True)
-    top_ids = {s["doc_id"] for s in scores_sorted[:top_k] if s.get("score", 0) >= 0.5}
-
-    return [d for d in candidates if d["id"] in top_ids]
+    cand_order = {doc["id"]: i for i, doc in enumerate(candidates)}
+    ranked = sorted(resolved_scores, key=lambda k: (-resolved_scores[k], cand_order[k]))
+    return [candidates[cand_order[k]] for k in ranked[:top_k] if resolved_scores[k] >= 0.5]
 
 
 # ─── Layer 3：精确回答 + 引用 ─────────────────────────────────────────────────
 
 def load_full_text(doc_id: str) -> str:
+    snap = snapshot_for(BASE_DIR)
+    if snap:
+        return snap.texts[doc_id][:15000]
     txt_path = RAW_DIR / f"{doc_id}.txt"
     if txt_path.exists():
         # 限制单文档最多 15000 字符（约 10K token）
@@ -397,16 +583,26 @@ def load_full_text(doc_id: str) -> str:
     return ""
 
 
-def load_summary_full(doc_id: str) -> dict:
+def load_summary_full(doc_id: str):
+    snap = snapshot_for(BASE_DIR)
+    if snap:
+        return snap.summaries[doc_id]
     p = WIKI_DIR / f"{doc_id}.summary.yaml"
     if p.exists():
         with open(p, "r", encoding="utf-8") as f:
-            return yaml.safe_load(f) or {}
+            loaded = yaml.safe_load(f)
+            return {} if loaded is None else loaded
     return {}
 
 
 def _load_ontology() -> dict:
     """加载全局本体树 + 实体关系供查询扩展用(缺失/为空 → 返回空 dict,降级纯 BM25)。"""
+    snap = snapshot_for(BASE_DIR)
+    if snap:
+        from scripts.ontology import infer_cross_doc_relations
+        edges = snap.entity["edges"]
+        return dict(snap.ontology, entity_relations=edges + infer_cross_doc_relations(
+            edges, ontology_tree=snap.ontology["ontology_tree"]))
     if not GLOBAL_ONTOLOGY_FILE.exists():
         return {}
     try:
@@ -443,15 +639,123 @@ ANSWER_SYSTEM = """你是一个专业的技术文档助理，服务于港口智�
 1. 严格基于提供的文档内容，不要添加文档中没有的信息
 2. 回答要准确、专业，保持原文的技术术语
 3. 每个关键信息点后面必须附带引用标注，格式: [文档标题 · 章节名]
-4. 在回答末尾统一列出"📎 来源"，包含文档 ID、标题、相关章节
+4. 正文结束后直接收尾，严禁自行在末尾列出“📎 来源”、“引用来源”或“文档 ID”汇总清单，来源信息由系统统一自动附加。
 
-如果文档内容不足以回答问题，明确说明"现有文档中未找到充分信息"。"""
+如果文档内容不足以回答问题，请在开头直接说明"现有文档中未找到充分信息"，不要编造信息或附带引用标注。"""
+
+SOURCE_SECTION_HEADER = "📎 **引用来源:**"
+CANDIDATE_SECTION_HEADER = "🔎 **检索候选（未支持上述问题，仅供参考）:**"
+INSUFFICIENT_EVIDENCE_PHRASES = (
+    "现有文档中未找到充分信息", "文档中未找到充分信息", "未找到充分信息", "未找到相关信息",
+    "未找到相关依据", "没有找到充分信息", "没有找到相关信息", "现有文档中无相关信息",
+    "现有文档中未包含", "提供的文档中未包含", "参考文档中未提及",
+)
+PURE_POINTER_CUES = (
+    "详见", "参见", "请见", "请参阅", "请查阅", "查阅", "请参考", "请查看", "可参考", "可查看",
+    "查看", "参考资料", "参考文档", "相关文档", "相关资料", "文档如下", "资料如下", "来源如下",
+    "如下所示", "列示如下", "附后", "见下文", "见下", "仅供参考",
+)
+REFUSAL_DISCLAIMER_CUES = PURE_POINTER_CUES + (
+    "主要涉及", "主要讨论", "主要介绍", "主要描述", "仅包含", "仅涉及", "仅提及", "未包含",
+    "未提及", "不包含", "不涉及", "无相关", "无关", "未找到", "没有找到", "不足以回答",
+    "无法确定", "无法回答",
+)
+FILLER_PREFIXES = (
+    "抱歉", "对不起", "很抱歉", "您好", "你好", "另外", "此外", "注", "说明", "具体内容",
+    "具体信息", "详细信息", "内容", "信息", "文档", "资料",
+)
+_SYSTEM_FOOTER = re.compile(
+    r"\n\n---\n(?:" + re.escape(SOURCE_SECTION_HEADER) + "|" + re.escape(CANDIDATE_SECTION_HEADER)
+    + r")(?:\n- (?:\[[^\n\]]+\]|`[^\n`]+`) 《[^\n]+》)+\s*$"
+)
+_INLINE_CITATION = re.compile(r"\[([^\]]+?)\s*·\s*([^\]]+)\]|(\[\d+\])")
+
+
+def _format_source_lines(used_docs: list[dict]) -> list[str]:
+    lines = []
+    for doc in used_docs:
+        doc_id = doc["id"]
+        label = f"`{doc_id}`" if doc_id.isdigit() else f"[{doc_id}]"
+        lines.append(f"- {label} 《{doc.get('title') or doc_id}》")
+    return lines
+
+
+def strip_system_source_footer(text: str) -> str:
+    """只移除确切的文末系统区块，正文中的格式示例仍属于回答。"""
+    return _SYSTEM_FOOTER.sub("", text)
+
+
+def _extract_valid_inline_citations(text: str, used_docs: list[dict]) -> list[str]:
+    valid_refs = {f"[{i + 1}]" for i in range(len(used_docs))}
+    valid_titles = {d.get("title") or d["id"] for d in used_docs if d.get("title") or d.get("id")}
+    return [m[0] for m in _INLINE_CITATION.finditer(text)
+            if m[3] in valid_refs or (m[1] and m[1].strip() in valid_titles and m[2].strip())]
+
+
+def _remove_tokens(text, tokens):
+    for token in sorted(set(tokens), key=len, reverse=True):
+        text = text.replace(token, "")
+    return text
+
+
+def _strip_citation_and_title_tokens(clause: str, used_docs: list[dict]) -> str:
+    text = _remove_tokens(clause, _extract_valid_inline_citations(clause, used_docs))
+    text = _remove_tokens(text, (d[k] for d in used_docs for k in ("title", "id") if d.get(k)))
+    text = re.sub(r"^\s*\d+[.、)]\s*", "", text)
+    return _remove_tokens(re.sub(r"[\W_]+", "", text), FILLER_PREFIXES)
+
+
+def _normalize_answer(text):
+    return re.sub(r"[\s*`~>#]+", "", text)
+
+
+def _is_substantive_cited_clause(clause, used_docs):
+    norm = _normalize_answer(clause)
+    return (bool(_extract_valid_inline_citations(clause, used_docs))
+            and not any(cue in norm for cue in INSUFFICIENT_EVIDENCE_PHRASES + REFUSAL_DISCLAIMER_CUES)
+            and len(_strip_citation_and_title_tokens(clause, used_docs)) >= 6)
+
+
+def _is_pure_pointer_or_title_clause(clause, used_docs):
+    norm = _normalize_answer(clause)
+    if any(cue in norm for cue in PURE_POINTER_CUES):
+        remaining = _strip_citation_and_title_tokens(_remove_tokens(clause, PURE_POINTER_CUES), used_docs)
+        if len(remaining) < 4:
+            return True
+    return (bool(_extract_valid_inline_citations(clause, used_docs))
+            and not _strip_citation_and_title_tokens(clause, used_docs))
+
+
+def classify_answer_evidence(answer_text: str, used_docs: list[dict] | None = None) -> str:
+    """按正文和实际注入的文档分类。无候选与异常由调用方单独标记。"""
+    if not answer_text or not answer_text.strip():
+        return "empty_response"
+    docs = used_docs or []
+    norm_full = _normalize_answer(answer_text)
+    clauses = [c for c in re.split(r"[。！？；\n]+", answer_text) if re.search(r"[^\W_]", c)]
+    if not clauses:
+        return "supported"
+    lead = norm_full if len(norm_full) <= 300 else norm_full[:240]
+    if any(phrase in lead for phrase in INSUFFICIENT_EVIDENCE_PHRASES):
+        if any(_is_substantive_cited_clause(c, docs) for c in clauses):
+            return "supported"
+        return "insufficient_evidence"
+    if (_extract_valid_inline_citations(answer_text, docs)
+            and all(_is_pure_pointer_or_title_clause(c, docs) for c in clauses)):
+        return "insufficient_evidence"
+    return "supported"
+
+
+def _record_evidence(output, status, docs):
+    if output is not None:
+        output.update(evidence_status=status, used_docs=docs)
 
 
 def layer3_answer(query: str, top_docs: list[dict],
                   client, model: str, index: dict,
                   contradictions: list[dict] | None = None,
-                  history: list[dict] | None = None) -> str:
+                  history: list[dict] | None = None, *, prepared_context=...,
+                  suppress_empty_sources=False, status_out=None) -> str:
     """Layer 3：基于精选文档全文生成最终回答(非流式,返回完整字符串)。
 
     Big-Loop #5: 委派给 layer3_answer_stream 并收集,保持单一真源。
@@ -460,104 +764,136 @@ def layer3_answer(query: str, top_docs: list[dict],
     """
     return "".join(layer3_answer_stream(
         query, top_docs, client, model, index,
-        contradictions=contradictions, history=history,
+        contradictions=contradictions, history=history, prepared_context=prepared_context,
+        suppress_empty_sources=suppress_empty_sources, status_out=status_out,
     ))
 
 
-def _build_layer3_context(query: str, top_docs: list[dict], index: dict,
-                          history: list[dict] | None = None):
-    """构建 Layer3 的 user_prompt + sources_section。
+def _build_layer3_context(query, top_docs, index, history=None):
+    result = _build_layer3_context_detailed(query, top_docs, index, history)
+    return result[:2] if result else None
 
-    返回 (user_prompt, sources_section) 或 None(无候选文档)。
-    Big-Loop #5 抽出,供流式/非流式共用,避免逻辑重复。
-    Big-Loop #8: history 携带多轮对话(最近若干轮),注入 prompt 让 LLM
-    解析追问代词(如"它的延迟要求"中的"它")。None/空 → 不注入(向后兼容)。
-    """
+
+def _extract_valid_sections(summary, *, strict):
+    def malformed():
+        if strict and active_snapshot():
+            raise PublishError("snapshot_corrupt")
+        return not strict, ""
+
+    if not isinstance(summary, dict):
+        return malformed()
+    sections = summary.get("sections")
+    if sections is None:
+        return True, ""
+    if not isinstance(sections, list):
+        return malformed()
+    lines = []
+    for section in sections:
+        if (not isinstance(section, dict) or not isinstance(section.get("title"), str)
+                or (section.get("page_range") is not None and not isinstance(section["page_range"], str))):
+            if strict:
+                return malformed()
+            continue
+        if len(lines) < 8:
+            lines.append(f"{section['title']}({section.get('page_range') or ''})")
+    return True, "章节目录: " + " | ".join(lines) if lines else ""
+
+
+def _build_layer3_context_detailed(query: str, top_docs: list[dict], index: dict,
+                                   history: list[dict] | None = None, *, require_nonempty_text=False):
+    """Return the prompt, sources and documents actually included, or None."""
+    used_docs = []
     context_parts = []
-    sources = []
     total_chars = 0
     CHAR_BUDGET = 40000  # 约 25K token
 
     for doc in top_docs:
-        if total_chars >= CHAR_BUDGET:
+        available = CHAR_BUDGET - total_chars
+        if available <= 0:
             break
         doc_id = doc["id"]
-        title = doc.get("title", doc_id)
-        full_text = load_full_text(doc_id)
-        summary = load_summary_full(doc_id)
+        title = doc.get("title") or doc_id
+        try:
+            full_text = load_full_text(doc_id)
+            summary = load_summary_full(doc_id)
+        except (OSError, UnicodeError, yaml.YAMLError, KeyError):
+            if active_snapshot():
+                raise PublishError("snapshot_corrupt") from None
+            logger.warning("文档证据暂时不可读，跳过该项")
+            continue
 
-        sections_info = ""
-        if summary.get("sections"):
-            sections_info = "章节目录: " + " | ".join(
-                f"{s['title']}({s.get('page_range','')})"
-                for s in summary.get("sections", [])[:8]
-            )
-
-        doc_ctx = f"【文档: {title}】\n{sections_info}\n\n{full_text}"
-        available = CHAR_BUDGET - total_chars
-        context_parts.append(doc_ctx[:available])
-        total_chars += min(len(doc_ctx), available)
-        sources.append(f"- [{doc_id}] 《{title}》")
+        valid, sections_info = _extract_valid_sections(summary, strict=require_nonempty_text)
+        if not valid:
+            continue
+        header = f"【文档: {title}】\n{sections_info}\n\n"
+        if require_nonempty_text:
+            if not isinstance(full_text, str) or not full_text.strip():
+                continue
+            text_budget = available - len(header)
+            if text_budget <= 0 or not full_text[:text_budget].strip():
+                break
+            snippet = header + full_text[:text_budget]
+        else:
+            snippet = (header + full_text)[:available]
+        context_parts.append(snippet)
+        total_chars += len(snippet)
+        used_docs.append(doc)
 
     if not context_parts:
         return None
 
     context = "\n\n" + "=" * 40 + "\n\n".join(context_parts)
-
-    # Big-Loop #8: 注入最近若干轮对话历史(截断到最近 10 条,避免吃文档预算)
     history_block = ""
-    if history:
-        recent = history[-10:]
-        lines = []
-        for turn in recent:
-            role = turn.get("role", "user")
-            content = (turn.get("content") or "").strip()
-            if not content:
-                continue
-            label = "用户" if role == "user" else "助手"
-            lines.append(f"{label}: {content}")
-        if lines:
-            history_block = "\n\n【对话历史】(用于理解追问,勿重复其中信息)\n" + "\n".join(lines)
+    recent = list(_iter_valid_history(history))[-10:]
+    if recent:
+        lines = [f"{'用户' if role == 'user' else '助手'}: {content}" for role, content in recent]
+        history_block = "\n\n【对话历史】(用于理解追问,勿重复其中信息)\n" + "\n".join(lines)
 
     user_prompt = f"查询问题: {query}{history_block}\n\n参考文档:{context}"
-    sources_section = "\n\n---\n📎 **引用来源:**\n" + "\n".join(sources)
-    return user_prompt, sources_section
+    sources_section = f"\n\n---\n{SOURCE_SECTION_HEADER}\n" + "\n".join(_format_source_lines(used_docs))
+    return user_prompt, sources_section, used_docs
 
 
 def layer3_answer_stream(query: str, top_docs: list[dict],
                          client, model: str, index: dict,
                          contradictions: list[dict] | None = None,
-                         history: list[dict] | None = None):
+                         history: list[dict] | None = None, *, prepared_context=...,
+                         include_sources=True, suppress_empty_sources=False, status_out=None):
     """Layer 3 流式版(Big-Loop #5):逐 token yield 答案,末尾 yield 提示+来源。
 
     真流式:首 token 不等全生成(感知延迟从"总时长"降到"首 token")。
     无候选文档 → yield 提示并返回。
     Big-Loop #8: history 携带多轮对话,透传给 _build_layer3_context。
     """
-    built = _build_layer3_context(query, top_docs, index, history=history)
-    if built is None:
-        yield "⚠️ 未找到相关文档，请调整查询关键词或扩充知识库。"
-        return
+    try:
+        built = (_build_layer3_context_detailed(query, top_docs, index, history=history)
+                 if prepared_context is ... else prepared_context)
+        if built is None:
+            _record_evidence(status_out, "no_candidates", [])
+            yield "⚠️ 未找到相关文档，请调整查询关键词或扩充知识库。"
+            return
 
-    user_prompt, sources_section = built
+        user_prompt, _, top_docs = built
+        enable_thinking = os.environ.get("ANSWER_ENABLE_THINKING", "false").lower() == "true"
+        answer_chunks = []
+        for token in llm_call_text_stream(
+            client, model, ANSWER_SYSTEM, user_prompt, enable_thinking=enable_thinking,
+        ):
+            answer_chunks.append(token)
+            yield token
 
-    # Big-Loop #5: Layer3 默认关思考(首 token ~0.4s,11x 提速)。
-    # 全文已 Stuffing,思考非必需;操作侧可设 ANSWER_ENABLE_THINKING=true 开回质量模式。
-    enable_thinking = os.environ.get("ANSWER_ENABLE_THINKING", "false").lower() == "true"
-
-    # 流式产出答案 token
-    for token in llm_call_text_stream(
-        client, model, ANSWER_SYSTEM, user_prompt, enable_thinking=enable_thinking,
-    ):
-        yield token
-
-    # 矛盾提示(附加,在来源前)
-    hint = _build_contradiction_hint(top_docs, contradictions)
-    if hint:
-        yield hint
-
-    # 来源
-    yield sources_section
+        status = classify_answer_evidence("".join(answer_chunks), top_docs)
+        _record_evidence(status_out, status, top_docs)
+        if status == "supported":
+            hint = _build_contradiction_hint(top_docs, contradictions)
+            if hint:
+                yield hint
+        if include_sources and not (status == "empty_response" and suppress_empty_sources):
+            header = CANDIDATE_SECTION_HEADER if status == "insufficient_evidence" else SOURCE_SECTION_HEADER
+            yield f"\n\n---\n{header}\n" + "\n".join(_format_source_lines(top_docs))
+    except Exception:
+        _record_evidence(status_out, "error", [])
+        raise
 
 
 def _build_contradiction_hint(top_docs: list[dict],
@@ -573,9 +909,11 @@ def _build_contradiction_hint(top_docs: list[dict],
     if not top_ids:
         return ""
     try:
-        from scripts.consistency import contradictions_for_docs, load_contradictions
+        from scripts.consistency import (
+            contradictions_for_docs, extract_effective_contradictions, load_contradictions,
+        )
         if contradictions is None:
-            contradictions = load_contradictions().get("contradictions", [])
+            contradictions = [] if active_snapshot() else extract_effective_contradictions(load_contradictions())
     except Exception:
         return ""
     hits = contradictions_for_docs(top_ids, contradictions)
@@ -596,14 +934,32 @@ def _build_contradiction_hint(top_docs: list[dict],
 
 # ─── 主检索流程 ──────────────────────────────────────────────────────────────
 
-def search(query: str, client, verbose: bool = True) -> str:
+def search(query: str, client, verbose: bool = True, *, used_docs_out=None,
+           evidence_status_out=None, suppress_empty_sources=False) -> str:
+    if not active_snapshot():
+        standalone = snapshot_for(BASE_DIR)
+        if standalone:
+            from scripts.logger import bind_log_directory
+            from scripts.consistency import audit_context
+            with bind_snapshot(standalone), bind_log_directory(standalone.base / "wiki"), audit_context(
+                    base=standalone.base):
+                return search(query, client, verbose, used_docs_out=used_docs_out,
+                              evidence_status_out=evidence_status_out,
+                              suppress_empty_sources=suppress_empty_sources)
     search_model = os.environ.get("SEARCH_MODEL", "gpt-4o")
 
     # 加载全局索引
-    if not INDEX_FILE.exists():
+    _record_evidence(evidence_status_out, "no_candidates", [])
+    if used_docs_out is not None:
+        used_docs_out.clear()
+    snap = active_snapshot()
+    if (snap and not snap.index["documents"]) or (not snap and not INDEX_FILE.exists()):
         return "⚠️ 知识库索引为空，请先运行 ingest.py 和 compile.py。"
-    with open(INDEX_FILE, "r", encoding="utf-8") as f:
-        index = yaml.safe_load(f) or {"documents": []}
+    if snap:
+        index = snap.index
+    else:
+        with open(INDEX_FILE, "r", encoding="utf-8") as f:
+            index = yaml.safe_load(f) or {"documents": []}
 
     if not index.get("documents"):
         return "⚠️ 知识库中暂无文档。"
@@ -631,20 +987,35 @@ def search(query: str, client, verbose: bool = True) -> str:
             print(f"  ✓ {d['id']}: {d.get('title','')}")
 
     if not top_docs:
-        top_docs = candidates[:3]  # 兜底：直接取前3
+        top_docs = select_layer2_fallback(candidates, query, limit=3, ontology=ontology)
 
     # Layer 3
     if verbose:
         print("[Layer 3] 生成精确回答...")
-    answer = layer3_answer(query, top_docs, client, search_model, index)
+    context = _build_layer3_context_detailed(query, top_docs, index, require_nonempty_text=True)
+    top_docs = context[2] if context else []
+    if used_docs_out is not None:
+        used_docs_out.extend(top_docs)
+    options = dict(prepared_context=context, suppress_empty_sources=suppress_empty_sources,
+                   status_out=evidence_status_out)
+    if snap:
+        from scripts.consistency import load_contradictions, extract_effective_contradictions
+        answer = "".join(layer3_answer_stream(query, top_docs, client, search_model, index,
+            contradictions=extract_effective_contradictions(load_contradictions()), **options))
+    else:
+        answer = layer3_answer(query, top_docs, client, search_model, index, **options)
 
-    from scripts.logger import global_logger
+    from scripts.logger import _DEFAULT_GLOBAL_LOGGER, _log_directory, bind_log_directory, global_logger
     used_docs = ", ".join(d["id"] for d in top_docs)
-    global_logger.log(
-        action="search",
-        target=query,
-        details=f"Used docs: {used_docs}"
-    )
+    default = global_logger is _DEFAULT_GLOBAL_LOGGER
+    scope = (bind_log_directory(snap.base / "wiki")
+             if snap and default and _log_directory.get() is None else nullcontext())
+    with scope:
+        if snap:
+            directory = _log_directory.get() if default else None
+            actual_path = directory / "log.md" if directory is not None else global_logger.log_file
+            check_output(snap.base, actual_path)
+        global_logger.log(action="search", target=query, details=f"Used docs: {used_docs}")
 
     return answer
 
@@ -658,7 +1029,9 @@ def main():
         for line in env_file.read_text(encoding="utf-8").splitlines():
             if "=" in line and not line.startswith("#"):
                 k, v = line.split("=", 1)
-                os.environ.setdefault(k.strip(), v.strip())
+                if k.strip().upper() in {"OPENAI_API_KEY", "OPENAI_BASE_URL", "SEARCH_MODEL",
+                                        "SCORE_ENABLE_THINKING", "ANSWER_ENABLE_THINKING"}:
+                    os.environ.setdefault(k.strip(), v.strip())
 
     client = get_llm_client()
 

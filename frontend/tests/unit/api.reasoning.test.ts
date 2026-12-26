@@ -2,6 +2,8 @@
  * tests/unit/api.reasoning.test.ts — 推理能力 API 客户端 TDD 测试 (Big-Loop #4)
  * 验证 lib/api.ts 新增的本体/实体图谱/一致性三个端点封装
  */
+export {};
+
 const mockFetch = jest.fn();
 global.fetch = mockFetch;
 
@@ -120,5 +122,33 @@ describe('triggerConsistencyCheck', () => {
             `${API_BASE}/api/v1/consistency`,
             { method: 'POST' }
         );
+    });
+});
+
+
+test('optional signal and retry only send requested fields', async () => {
+    const signal = new AbortController().signal;
+    const options = { retry_failed_only: true, base_run_id: 'base' };
+    mockFetch.mockResolvedValue(ok({}));
+    await apiModule.fetchConsistency(signal);
+    await apiModule.triggerConsistencyCheck(options, signal);
+    expect(mockFetch.mock.calls).toEqual([
+        [`${API_BASE}/api/v1/consistency`, { signal }],
+        [`${API_BASE}/api/v1/consistency`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(options), signal,
+        }],
+    ]);
+});
+
+test.each([
+    ['stale_run', '刷新'], ['input_changed', '知识库'], ['no_retryable_pairs', '无可重试'],
+    ['legacy_report_not_retryable', '旧版'], ['corrupt_report', '损坏'],
+    ['consistency_busy', '稽核'], ['compile_in_progress', '编译'],
+])('safe audit refusal %s', async (code, copy) => {
+    mockFetch.mockResolvedValueOnce({ ok: false, status: 409,
+        json: async () => ({ detail: { code, message: 'SECRET' } }) });
+    await expect(apiModule.triggerConsistencyCheck()).rejects.toMatchObject({
+        status: 409, code, message: expect.stringContaining(copy),
     });
 });

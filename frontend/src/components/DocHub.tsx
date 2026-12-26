@@ -12,7 +12,7 @@
 import React from 'react';
 import Link from 'next/link';
 import { ArrowLeft, FileText, Tags, Link2, AlertTriangle, FileSearch } from 'lucide-react';
-import { jobPending, getCompileErrorMessage, type DocMeta, type DocJobReceipt, type DocVersionsResponse } from '@/lib/api';
+import { jobPending, getCompileErrorMessage, workspaceHref, type DocMeta, type DocJobReceipt, type DocVersionsResponse } from '@/lib/api';
 import { Card } from '@/components/ui/Card';
 import { Badge, STATUS_BADGE_VARIANT, STATUS_BADGE_LABEL } from '@/components/ui/Badge';
 import { cn } from '@/lib/utils';
@@ -159,6 +159,9 @@ export default function DocHub({
                 </div>
                 <div className="mt-2 flex flex-wrap gap-4 text-xs text-ink-3">
                     <span className="font-mono">{doc.id}</span>
+                    <Link href={workspaceHref(doc)} className="font-medium text-accent hover:underline">
+                        在工作台查证
+                    </Link>
                     {doc.char_count ? <span>{doc.char_count.toLocaleString('zh-CN')} 字</span> : null}
                     {shortDate(doc.ingested_at) && <span>{shortDate(doc.ingested_at)}</span>}
                     {doc.doc_version_id && <>

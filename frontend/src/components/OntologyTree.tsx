@@ -5,6 +5,7 @@
  */
 'use client';
 import React, { useState } from 'react';
+import Link from 'next/link';
 import { ChevronRight } from 'lucide-react';
 import type { OntologyNode } from '@/lib/api';
 import { cn } from '@/lib/utils';
@@ -18,61 +19,60 @@ function TreeNode({ node, level }: { node: OntologyNode; level: number }) {
     const hasChildren = Array.isArray(node.children) && node.children!.length > 0;
     const [open, setOpen] = useState(level < 1); // 顶层默认展开
 
-    const toggle = () => hasChildren && setOpen(o => !o);
+    const label = (
+        <>
+            {/* chevron(有子节点)或圆点(叶子) */}
+            <span className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center text-ink-3">
+                {hasChildren ? (
+                    <ChevronRight
+                        size={14}
+                        strokeWidth={2.25}
+                        className={cn('transition-transform duration-150', open && 'rotate-90')}
+                    />
+                ) : (
+                    <span className="inline-block h-1 w-1 rounded-full bg-line-strong" />
+                )}
+            </span>
+            <span className="min-w-0 flex-1">
+                <span
+                    className={cn(
+                        'text-ink',
+                        level === 0 ? 'text-sm font-semibold' : 'text-[13px]',
+                    )}
+                >
+                    {node.term}
+                </span>
+                {hasChildren && (
+                    <span className="ml-2 rounded-full bg-subtle px-1.5 py-px text-[10px] font-medium text-ink-3">
+                        {node.children!.length}
+                    </span>
+                )}
+                {node.parent && (
+                    <span className="ml-2 text-[11px] text-ink-3">↑ {node.parent}</span>
+                )}
+                {node.definition && (
+                    <span data-role="ontology-def" className="mt-0.5 block text-xs leading-5 text-ink-3">
+                        {node.definition}
+                    </span>
+                )}
+            </span>
+        </>
+    );
+    const row = 'flex min-w-0 flex-1 items-start gap-1.5 rounded-md px-2 py-1.5 text-left';
 
     return (
         <div data-role="ontology-node" className={cn(level > 0 && 'ml-4 border-l border-line pl-3')}>
-            <div
-                role={hasChildren ? 'button' : undefined}
-                tabIndex={hasChildren ? 0 : undefined}
-                aria-expanded={hasChildren ? open : undefined}
-                onClick={toggle}
-                onKeyDown={e => {
-                    if (hasChildren && (e.key === 'Enter' || e.key === ' ')) {
-                        e.preventDefault();
-                        toggle();
-                    }
-                }}
-                className={cn(
-                    'flex items-start gap-1.5 rounded-md px-2 py-1.5 transition-colors',
-                    hasChildren && 'cursor-pointer hover:bg-hover',
-                )}
-            >
-                {/* chevron(有子节点)或圆点(叶子) */}
-                <span className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center text-ink-3">
-                    {hasChildren ? (
-                        <ChevronRight
-                            size={14}
-                            strokeWidth={2.25}
-                            className={cn('transition-transform duration-150', open && 'rotate-90')}
-                        />
-                    ) : (
-                        <span className="inline-block h-1 w-1 rounded-full bg-line-strong" />
-                    )}
-                </span>
-                <div className="min-w-0 flex-1">
-                    <span
-                        className={cn(
-                            'text-ink',
-                            level === 0 ? 'text-sm font-semibold' : 'text-[13px]',
-                        )}
-                    >
-                        {node.term}
-                    </span>
-                    {hasChildren && (
-                        <span className="ml-2 rounded-full bg-subtle px-1.5 py-px text-[10px] font-medium text-ink-3">
-                            {node.children!.length}
-                        </span>
-                    )}
-                    {node.parent && (
-                        <span className="ml-2 text-[11px] text-ink-3">↑ {node.parent}</span>
-                    )}
-                    {node.definition && (
-                        <div data-role="ontology-def" className="mt-0.5 text-xs leading-5 text-ink-3">
-                            {node.definition}
-                        </div>
-                    )}
-                </div>
+            <div className="flex items-start gap-2">
+                {hasChildren ? (
+                    <button type="button" aria-expanded={open} onClick={() => setOpen(value => !value)}
+                        className={cn(row, 'cursor-pointer transition-colors hover:bg-hover')}>
+                        {label}
+                    </button>
+                ) : <div className={row}>{label}</div>}
+                <Link href={`/workspace?term=${encodeURIComponent(node.term)}`}
+                    className="shrink-0 rounded-md px-2 py-1.5 text-xs text-accent hover:bg-accent-soft">
+                    工作台
+                </Link>
             </div>
             {hasChildren && open && (
                 <div data-role="ontology-children">

@@ -17,6 +17,8 @@ jest.mock('next/navigation', () => ({
     usePathname: () => '/workspace',
     useSearchParams: () => new URLSearchParams(mockParams),
 }));
+// Exercise the installed ESM renderer here instead of Jest's text-only Markdown stub.
+jest.mock('react-markdown', () => process.getBuiltinModule('node:module').createRequire(__filename)('react-markdown'));
 
 const originalFetch = global.fetch;
 const originalDecoder = global.TextDecoder;
@@ -110,6 +112,15 @@ test.each(['qa', 'auto', 'compare'] as const)('single comparison selection and L
     if (mode === 'qa') expect(result('doc_b')?.source.sources).toEqual([doc('doc_b')]);
     else expect(result('doc_b')).toBeNull();
     expect(parse([meta, route('L1', ['doc_b']), delta, source(['doc_b']), done], request)).toBeNull();
+});
+
+test.each(['supported', 'insufficient_evidence'])('single focus only accepts the selected source for %s', status => {
+    const request = { query: '分析正文', context: { doc_id: 'A' } };
+    const focused = { ...route('L1', [], 'A'), single_doc_focus: true };
+    const result = (ids: string[]) => parse([meta, focused, delta, source(ids, status), done], request);
+    expect(result(['A'])?.source.sources).toEqual([doc('A')]);
+    expect(result(['B'])).toBeNull();
+    expect(result(['A', 'B'])).toBeNull();
 });
 
 test('version and compile notices are bound to the exact participating document', () => {
@@ -350,6 +361,102 @@ function send(question: string) {
     fireEvent.change(screen.getByLabelText('查证问题'), { target: { value: question } });
     fireEvent.click(screen.getByRole('button', { name: '发送' }));
 }
+
+async function renderAnswer(text: string) {
+    fetchMock.mockResolvedValueOnce(response([meta, l1, { ...delta, text }, source(['A']), done]));
+    render(<WorkspaceClient />);
+    await act(async () => send('展示结果'));
+    return screen.getByRole('article');
+}
+
+test('answer renders aligned GFM cells, inline Markdown and surrounding prose', async () => {
+    const article = await renderAnswer([
+        '表前说明',
+        '| **项目** | 指标 | 依据 |',
+        '| :--- | :---: | ---: |',
+        '| 甲\\|乙 | `A\\|B` | [参考](https://a.com/ref) |',
+        '丙 | **加粗**',
+        '丁 | 12 | 13 | 多余列',
+        '表后说明',
+    ].join('\r\n'));
+    const table = article.querySelector('table');
+    expect(table).toBeInTheDocument();
+    const headers = table!.querySelectorAll('thead th');
+    const rows = table!.querySelectorAll<HTMLTableRowElement>('tbody tr');
+    expect(headers).toHaveLength(3);
+    expect(rows).toHaveLength(3);
+    expect(headers[0].querySelector('strong')).toHaveTextContent('项目');
+    const cells = rows[0].querySelectorAll('td');
+    ['left', 'center', 'right'].forEach((textAlign, i) => {
+        expect(headers[i]).toHaveStyle({ textAlign });
+        expect(cells[i]).toHaveStyle({ textAlign });
+    });
+    expect(cells[0]).toHaveTextContent('甲|乙');
+    expect(cells[1].querySelector('code')).toHaveTextContent('A|B');
+    const link = within(cells[2]).getByRole('link', { name: '参考' });
+    expect(link).toHaveAttribute('href', 'https://a.com/ref');
+    expect(link).toHaveAttribute('rel', 'noopener noreferrer');
+    expect(rows[1].querySelector('strong')).toHaveTextContent('加粗');
+    expect(Array.from(rows[1].cells, c => c.textContent)).toEqual(['丙', '加粗', '']);
+    expect(Array.from(rows[2].cells, c => c.textContent)).toEqual(['丁', '12', '13']);
+    expect(article).toHaveTextContent(/表前说明.*项目.*表后说明/);
+    expect(article).not.toHaveTextContent(':---');
+});
+
+test('table headers and cells block HTML, images and unsafe links', async () => {
+    const article = await renderAnswer([
+        '[bad](javascript:alert(1)) | <img src=x onerror=alert(1)> | ![x](https://a.com/x.png)',
+        '--- | --- | ---',
+        '<script>alert(1)</script> | ![x](https://a.com/x.png) | [bad](javascript:alert(1))',
+        '[bad](data:text/html,bad) | [bad](vbscript:bad) | <b>文本</b>',
+    ].join('\n'));
+    const table = article.querySelector('table');
+    expect(table).toBeInTheDocument();
+    expect(table!.querySelectorAll('img, script, a, b')).toHaveLength(0);
+    expect(table).toHaveTextContent('文本');
+});
+
+test.each(['```', '~~~'])('answer skips tables inside %s fences and resumes after the closing fence', async fence => {
+    const article = await renderAnswer([
+        fence + fence[0] + 'md', fence, '    ' + fence.repeat(2), '代码 | 示例', '--- | ---', '甲 | 乙', fence.repeat(2),
+        '名称 | 数量', '--- | ---:', '丙 | 3',
+        fence, '代码 | 示例', '--- | ---', '丁 | 4',
+    ].join('\n'));
+    expect(article.querySelectorAll('table')).toHaveLength(1);
+    expect(article.querySelector('table')).toHaveTextContent('丙');
+    expect(article.querySelector('table')).not.toHaveTextContent(/代码|甲|丁/);
+    expect(article.querySelectorAll('pre code')).toHaveLength(2);
+});
+
+test.each(['', '\n:--- | ---:', '\n甲 | 乙', '\n--- | --\n甲 | 乙', '\n--- | --- | ---\n甲 | 乙'])(
+    'incomplete or malformed table stays ordinary Markdown (%j)', async suffix => {
+        const article = await renderAnswer('名称 | 数量' + suffix);
+        expect(article.querySelector('table')).toBeNull();
+        expect(article).toHaveTextContent('名称 | 数量');
+    },
+);
+
+test('partial stream renders Markdown without enabling links until the source is validated', async () => {
+    const chunk = (...frames: unknown[]) => ({
+        done: false, value: new TextEncoder().encode(frames.map(x => 'data: ' + JSON.stringify(x) + '\n\n').join('')),
+    });
+    let resume!: (data: unknown) => void;
+    const waitForChunk = () => new Promise(resolve => { resume = resolve; });
+    const text = '**说明**\n\n指标 | 依据\n--- | ---';
+    const read = jest.fn().mockResolvedValueOnce(chunk(meta, l1, { ...delta, text }))
+        .mockImplementationOnce(waitForChunk).mockImplementationOnce(waitForChunk).mockResolvedValue({ done: true });
+    fetchMock.mockResolvedValueOnce({ ok: true, body: { getReader: () => ({ read, releaseLock: jest.fn() }) } });
+    const { container } = render(<WorkspaceClient />);
+    await act(async () => send('分段查证'));
+    expect(container.querySelector('strong')).toHaveTextContent('说明');
+    expect(screen.queryByRole('table')).toBeNull();
+    await act(async () => resume(chunk({ ...delta, text: '\n数量 | [参考](https://a.com/ref)' })));
+    expect(screen.getByRole('table')).toHaveTextContent('参考');
+    expect(screen.queryByRole('link', { name: '参考' })).toBeNull();
+    expect(screen.queryByRole('article')).toBeNull();
+    await act(async () => resume(chunk(source(['A']), done)));
+    expect(within(screen.getByRole('article')).getByRole('link', { name: '参考' })).toHaveAttribute('href', 'https://a.com/ref');
+});
 
 test('qa accepts a relevant doc_b outside the comparison selection and commits it to the conversation', async () => {
     const reply = [meta, route('L1', ['doc_a']), delta, source(['doc_b']), done];

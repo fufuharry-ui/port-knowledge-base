@@ -380,6 +380,33 @@ def test_structured_no_model(local, query, ctx, kind):
     main.get_llm_client.assert_not_called()
 
 
+def test_profile_merges_reverse_edges_by_type_but_preserves_audit_edges():
+    docs = {key: dict(id=key, searchable=True) for key in "AB"}
+    edges = [
+        dict(source="A", target="B", type="same_topic", confidence=0.7),
+        dict(source="A", target="B", type="supplements", confidence=0.8),
+        dict(source="B", target="A", type="same_topic", confidence=0.9),
+    ]
+    profile = w._profile(docs["A"], docs, dict(edges=edges))
+    related, = profile["related_docs"]
+    assert related["relations"] == [dict(type="same_topic", confidence=0.9),
+                                    dict(type="supplements", confidence=0.8)]
+    assert (related["doc_id"], related["type"], related["confidence"]) == ("B", "same_topic", 0.9)
+    assert profile["relations"] == edges
+
+
+def test_profile_keeps_strongest_visible_relation_even_after_caps():
+    docs = {key: dict(id=key, searchable=True) for key in "AB"}
+    edges = [dict(source="A", target="B", type=f"r{i}", confidence=None) for i in range(61)]
+    edges.extend(dict(source="B", target="A", type="r3", confidence=c) for c in (0, None, -1))
+    profile = w._profile(docs["A"], docs, dict(edges=edges))
+    related, = profile["related_docs"]
+    assert [r["type"] for r in related["relations"]] == [f"r{i}" for i in range(10)]
+    assert related["relations"][3]["confidence"] == 0
+    assert (related["type"], related["confidence"]) == ("r3", 0)
+    assert profile["relations"] == edges[:60]
+
+
 @pytest.fixture
 def models(monkeypatch):
     layer1 = Mock(side_effect=lambda q, index, **kw: index["documents"][:3])
@@ -472,17 +499,45 @@ def test_historical_route_08_deleted_direct(local, monkeypatch):
 ])
 def test_route_priority_focus(local, models, q, context, level):
     rows = frames(local, q, **context)
-    assert rows[1]["level"] == level and all(m.call_count == 1 for m in models)
+    single = level == "L1" and bool(context.get("doc_id"))
+    assert rows[1]["level"] == level and rows[1]["single_doc_focus"] is single
+    assert tuple(m.call_count for m in models) == ((0, 0, 1) if single else (1, 1, 1))
     if context.get("doc_id"):
         assert rows[-2]["sources"][0]["doc_id"] == "G"
+
+
+def test_single_focus_only_sends_selected_document_to_layer3(local, models, monkeypatch):
+    build = Mock(wraps=s._build_layer3_context_detailed)
+    answer = Mock(wraps=s.layer3_answer_stream)
+    monkeypatch.setattr(s, "_build_layer3_context_detailed", build)
+    monkeypatch.setattr(main, "layer3_answer_stream", answer)
+    rows = frames(local, "对比这份方案里的正文要求", doc_id="G")
+    assert rows[1]["single_doc_focus"] is True
+    assert [r["doc_id"] for r in rows[-2]["sources"]] == ["G"]
+    assert tuple(m.call_count for m in models) == (0, 0, 1)
+    assert build.call_count == answer.call_count == 1
+    for docs in (build.call_args.args[1], build.call_args.args[2]["documents"],
+                 answer.call_args.args[1], answer.call_args.args[4]["documents"],
+                 answer.call_args.kwargs["prepared_context"][2]):
+        assert [d["id"] for d in docs] == ["G"]
+
+
+@pytest.mark.parametrize("context", [{}, dict(doc_id="G", mode_hint="qa")])
+def test_clear_focus_or_use_qa_restores_library_search(local, models, context):
+    rows = frames(local, "总结正文", **context)
+    assert rows[1]["level"] == "L1" and rows[1]["single_doc_focus"] is False
+    assert tuple(m.call_count for m in models) == (1, 1, 1)
+    assert [r["doc_id"] for r in rows[-2]["sources"]] == ["C", "B", "A"]
 
 
 def test_focus_body_preflight(local, models, monkeypatch):
     monkeypatch.setattr(s, "load_full_text", lambda key: "   ")
     rows = frames(local, "总结正文", doc_id="A")
-    assert rows[-2]["evidence_status"] == "no_candidates"
-    assert rows[1]["notices"][0]["code"] == "focus_doc_body_unavailable"
-    assert not any(m.called for m in models)
+    assert rows[1]["single_doc_focus"] is True
+    assert rows[-2] == dict(type="source", evidence_status="no_candidates", sources=[])
+    assert rows[1]["notices"] == [dict(code="focus_doc_body_unavailable", doc_id="A")]
+    assert tuple(m.call_count for m in models) == (0, 0, 0)
+    main.get_llm_client.assert_not_called()
 
 
 def test_components_caps_inference():

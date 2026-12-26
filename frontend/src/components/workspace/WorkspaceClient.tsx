@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useRef, useState } from 'react';
 import { useSearchParams } from 'next/navigation';
 import Link from 'next/link';
 import Markdown from 'react-markdown';
@@ -23,18 +23,112 @@ const notices: Record<string, string> = {
 const field = 'w-full rounded-lg border border-line-strong bg-surface px-3 py-2 text-sm';
 const link = 'text-xs font-medium text-accent hover:underline';
 
-function Answer({ text }: { text: string }) {
+type TableBlock = {
+    header: string[];
+    align: ('left' | 'center' | 'right')[];
+    rows: string[][];
+};
+
+function tableCells(line: string, requirePipe = true) {
+    const cells: string[] = [];
+    let cell = '';
+    for (let i = 0; i < line.length; i++) {
+        if (line[i] === '\\' && i + 1 < line.length) {
+            // Consume escapes in pairs, leaving non-pipe escapes for Markdown.
+            if (line[i + 1] !== '|') cell += '\\';
+            cell += line[++i];
+        } else if (line[i] === '|') {
+            cells.push(cell.trim());
+            cell = '';
+        } else {
+            cell += line[i];
+        }
+    }
+    if (requirePipe && !cells.length) return null;
+    cells.push(cell.trim());
+    if (!cells[0]) cells.shift();
+    if (!cells[cells.length - 1]) cells.pop();
+    return cells.length ? cells : null;
+}
+
+const fenceMarker = /^ {0,3}(?:[-+*]\s+|\d+[.)]\s+)?(`{3,}|~{3,})/;
+
+function answerBlocks(text: string) {
+    const blocks: (string | TableBlock)[] = [];
+    const lines = text.split(/\r\n?|\n/);
+    let start = 0, fence = '';
+    for (let i = 0; i + 2 < lines.length; i++) {
+        const marker = lines[i].match(fenceMarker)?.[1];
+        if (fence) {
+            if (marker?.startsWith(fence) && lines[i].trim() === marker) fence = '';
+            continue;
+        }
+        if (marker) {
+            fence = marker;
+            continue;
+        }
+        if (!lines[i].includes('|') || /^(?: {4}| {0,3}\t)/.test(lines[i])) continue;
+        const header = tableCells(lines[i]);
+        const separators = tableCells(lines[i + 1], false);
+        if (!header || !separators || header.length !== separators.length ||
+            !separators.every(s => /^:?-{3,}:?$/.test(s))) continue;
+
+        const rows: string[][] = [];
+        let end = i + 2;
+        while (end < lines.length && !fenceMarker.test(lines[end])) {
+            const row = tableCells(lines[end]);
+            if (!row) break;
+            rows.push(row);
+            end++;
+        }
+        if (!rows.length) continue;
+        if (start < i) blocks.push(lines.slice(start, i).join('\n'));
+        blocks.push({
+            header, rows,
+            align: separators.map(s => !s.endsWith(':') ? 'left' : s.startsWith(':') ? 'center' : 'right'),
+        });
+        start = end;
+        i = end - 1;
+    }
+    if (start < lines.length) blocks.push(lines.slice(start).join('\n'));
+    return blocks;
+}
+
+const Answer = memo(function Answer({ text, pending = false }: { text: string; pending?: boolean }) {
+    const markdown = (value: string, key?: number) => (
+        <Markdown key={key} skipHtml disallowedElements={['img']} components={{
+            img: () => null,
+            a: ({ href, children }) => !pending && href && /^https?:\/\/[^\s\\]+$/i.test(href)
+                ? <a href={href} target="_blank" rel="noopener noreferrer" className="text-accent underline">{children}</a>
+                : <span>{children}</span>,
+        }}>{value}</Markdown>
+    );
+
     return (
         <div className="space-y-3 break-words text-sm leading-7 text-ink [&_ol]:list-decimal [&_ol]:pl-5 [&_pre]:overflow-auto [&_ul]:list-disc [&_ul]:pl-5">
-            <Markdown skipHtml disallowedElements={['img']} components={{
-                img: () => null,
-                a: ({ href, children }) => href && /^https?:\/\/[^\s\\]+$/i.test(href)
-                    ? <a href={href} target="_blank" rel="noopener noreferrer" className="text-accent underline">{children}</a>
-                    : <span>{children}</span>,
-            }}>{text}</Markdown>
+            {answerBlocks(text).map((block, i) => typeof block === 'string' ? markdown(block, i) : (
+                <div key={i} className="overflow-x-auto rounded-lg border border-line">
+                    <table className="w-full text-xs leading-6 [&_td]:min-w-24 [&_td]:px-3 [&_td]:py-2 [&_td]:align-top">
+                        <thead className="bg-subtle"><tr>
+                            {block.header.map((cell, col) => (
+                                <th key={col} scope="col" className="px-3 py-2 font-semibold" style={{ textAlign: block.align[col] }}>
+                                    {markdown(cell)}
+                                </th>
+                            ))}
+                        </tr></thead>
+                        <tbody>{block.rows.map((row, r) => (
+                            <tr key={r} className="border-t border-line">
+                                {block.align.map((textAlign, col) => (
+                                    <td key={col} style={{ textAlign }}>{markdown(row[col] ?? '')}</td>
+                                ))}
+                            </tr>
+                        ))}</tbody>
+                    </table>
+                </div>
+            ))}
         </div>
     );
-}
+});
 
 function bindContext(focus: WorkspaceRef | null, term: string, compare: WorkspaceRef[], mode: Mode): WorkspaceContext {
     return {
@@ -248,7 +342,7 @@ export default function WorkspaceClient() {
                         <h2 className="font-semibold">{pending}</h2>
                         <ThoughtTrace thoughts={thoughts} isStreaming />
                         <p className="text-xs text-ink-2">正在查证，结果待校验</p>
-                        <p className="whitespace-pre-wrap break-words text-sm">{draft}</p>
+                        {draft && <Answer text={draft} pending />}
                     </section>}
                     {error && <div role="alert" className="rounded-lg bg-warning-soft p-4 text-sm text-warning-ink">
                         {error} <button className="underline" onClick={() => lastRequest.current && void submit(lastRequest.current)}>重试</button>

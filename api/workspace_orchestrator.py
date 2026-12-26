@@ -352,21 +352,30 @@ def _relation(row):
 
 
 def _profile(doc, docs, graph):
-    related, relations = {}, []
+    by_doc, relations = {}, []
     for row in graph["edges"]:
         a, b = row.get("source"), row.get("target")
         if a == b or doc["id"] not in (a, b) or a not in docs or b not in docs:
             continue
         other = b if a == doc["id"] else a
         edge = _relation(row)
-        rel = dict(type=edge["type"], confidence=edge["confidence"])
         if len(relations) < 60:
             relations.append(edge)
-        if other not in related and len(related) < 50:
-            related[other] = dict(doc_id=other, title=_source(docs[other])["title"], **rel, relations=[])
-        if other in related and len(related[other]["relations"]) < 10:
-            related[other]["relations"].append(rel)
-    return dict(doc=_public_doc(doc), related_docs=list(related.values()), relations=relations)
+        if other not in by_doc and len(by_doc) >= 50:
+            continue
+        # Cap distinct types in first-seen order, but still accept stronger reverse edges.
+        scores = by_doc.setdefault(other, {})
+        kind, score = edge["type"], edge["confidence"]
+        if kind not in scores and len(scores) >= 10:
+            continue
+        if scores.get(kind) is None or (score is not None and score > scores[kind]):
+            scores[kind] = score
+    related = []
+    for other, scores in by_doc.items():
+        labels = [dict(type=kind, confidence=score) for kind, score in scores.items()]
+        primary = max(labels, key=lambda r: r["confidence"] if r["confidence"] is not None else -math.inf)
+        related.append(dict(doc_id=other, title=_source(docs[other])["title"], **primary, relations=labels))
+    return dict(doc=_public_doc(doc), related_docs=related, relations=relations)
 
 
 def _terms(ontology):
@@ -528,11 +537,15 @@ def _turn_events(req, http_request, deps, snap, cancel_event):
         if len(top) == 1 and not _has_readable_body(top[0]):
             _notice(notices, "focus_doc_body_unavailable", top[0]["id"])
             top = []
-    elif single and not _has_readable_body(focus):
-        _notice(notices, "focus_doc_body_unavailable", focus["id"])
+    elif single:
+        if _has_readable_body(focus):
+            top = [focus]
+            index = dict(index, documents=top)
+        else:
+            _notice(notices, "focus_doc_body_unavailable", focus["id"])
     else:
         top, client = _select(req, dict(index, documents=list(indexed.values())), deps,
-                              focus if single or level == "L2" else None, level == "L2", cancel_event)
+                              focus if level == "L2" else None, level == "L2", cancel_event)
         if level == "L2" and len(top) < 2:
             _notice(notices, "compare_target_invalid_or_insufficient")
             if top:
@@ -541,7 +554,7 @@ def _turn_events(req, http_request, deps, snap, cancel_event):
     built = search._build_layer3_context_detailed(req.query, top, index, history=req.history,
                                                    require_nonempty_text=True) if top else None
     used = built[2] if built else []
-    if single and (not used or used[0]["id"] != focus["id"]):
+    if single and (len(used) != 1 or used[0]["id"] != focus["id"]):
         _notice(notices, "focus_doc_body_unavailable", focus["id"])
         used = []
     yield route

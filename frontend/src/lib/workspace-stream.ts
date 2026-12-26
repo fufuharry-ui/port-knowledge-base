@@ -269,7 +269,7 @@ function validSource(x: Obj, meta: Meta, route: Route, orig: Original, matrix?: 
         return !!matrix && sameRefs(refs, matrix.included_refs) &&
             (!orig.hasExplicitCompare || equal(ids(matrix.docs), valid));
     }
-    if (route.single_doc_focus && refs[0].doc_id !== route.resolved_context.doc_id) return false;
+    if (route.single_doc_focus && (refs.length !== 1 || refs[0].doc_id !== route.resolved_context.doc_id)) return false;
     return orig.mode === 'qa' || !orig.hasExplicitCompare || valid.length !== 1 || equal(ids(refs), valid);
 }
 

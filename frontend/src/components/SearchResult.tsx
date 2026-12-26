@@ -9,10 +9,12 @@ import { Spinner } from '@/components/ui/Spinner';
 interface SearchResultProps {
     answer: string;
     sources: SearchSource[];
+    sourcesKind?: 'citations' | 'candidates';
     isLoading: boolean;
 }
 
-export default function SearchResult({ answer, sources, isLoading }: SearchResultProps) {
+export default function SearchResult({ answer, sources, sourcesKind = 'citations', isLoading }: SearchResultProps) {
+    const candidates = sourcesKind === 'candidates';
     if (!isLoading && !answer) {
         return (
             <div
@@ -60,9 +62,10 @@ export default function SearchResult({ answer, sources, isLoading }: SearchResul
             {/* Sources */}
             {sources.length > 0 && (
                 <div className="flex flex-col gap-2">
-                    <div className="flex items-center gap-1.5 text-[11px] font-medium text-ink-3">
+                    <div data-testid="sources-heading" data-sources-kind={sourcesKind}
+                        className="flex items-center gap-1.5 text-[11px] font-medium text-ink-3">
                         <Paperclip size={12} />
-                        引用来源
+                        {candidates ? '检索候选（未支持上述问题，仅供参考）' : '引用来源'}
                     </div>
                     <div className="flex flex-wrap gap-2">
                         {sources.map(src => (
@@ -70,10 +73,13 @@ export default function SearchResult({ answer, sources, isLoading }: SearchResul
                                 key={src.doc_id}
                                 href={`/wiki/${src.doc_id}`}
                                 data-testid={`source-badge-${src.doc_id}`}
-                                className="source-badge no-underline"
+                                className={candidates
+                                    ? 'inline-flex items-center gap-1 rounded-md border border-line bg-subtle px-2 py-1 text-xs text-ink-2 no-underline hover:bg-hover'
+                                    : 'source-badge no-underline'}
                                 title={`查看《${src.title ?? src.doc_id}》文档详情`}
                             >
-                                <span className="font-mono text-[10px] text-accent-ink">{src.doc_id}</span>
+                                <span className={candidates ? 'font-mono text-[10px] text-ink-3'
+                                    : 'font-mono text-[10px] text-accent-ink'}>{src.doc_id}</span>
                                 {src.title && (
                                     <>
                                         <span className="text-ink-3">·</span>

@@ -1,7 +1,7 @@
 'use client';
 import React, { useEffect, useRef, useState } from 'react';
 import { useParams } from 'next/navigation';
-import DocHub, { type RelatedDoc, type DocContradiction } from '@/components/DocHub';
+import DocHub, { aggregateRelatedDocs, type RelatedDoc, type DocContradiction } from '@/components/DocHub';
 import { Card } from '@/components/ui/Card';
 import { Skeleton, SkeletonText } from '@/components/ui/Skeleton';
 import {
@@ -41,11 +41,12 @@ function isMissing(error: unknown) {
 
 function relatedTo(id: string, graph?: GraphData): RelatedDoc[] {
     const titles = new Map(graph?.nodes?.map(n => [n.id, n.title ?? n.id]));
-    return (graph?.edges ?? []).filter(e => e.source === id || e.target === id).map(e => {
+    const raw = (graph?.edges ?? []).filter(e => e.source === id || e.target === id).map(e => {
         const other = e.source === id ? e.target : e.source;
         return { doc_id: other, title: titles.get(other) ?? other,
             type: e.type ?? 'related_to', confidence: e.confidence };
     });
+    return aggregateRelatedDocs(raw, id);
 }
 
 function conflicts(id: string, report?: ConsistencyReport): DocContradiction[] {

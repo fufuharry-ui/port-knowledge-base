@@ -3,7 +3,7 @@
  * 输入术语 + 深度 → 展示多跳邻居术语 + 关系边表格(谁依赖/属于/支撑谁)
  */
 'use client';
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { useSearchParams } from 'next/navigation';
 import { Share2 } from 'lucide-react';
 import { PageHeader } from '@/components/ui/PageHeader';
@@ -30,43 +30,68 @@ export default function EntityGraphPage() {
     );
 }
 
+function parseDepth(raw: string | null) {
+    return raw === '1' || raw === '2' || raw === '3' ? Number(raw) : 2;
+}
+
 function EntityGraphContent() {
     const [term, setTerm] = useState('5G技术');
     const [depth, setDepth] = useState(2);
     const [data, setData] = useState<EntityGraphData | null>(null);
     const [pending, setPending] = useState<{ term: string; depth: number } | null>(null);
     const latestRequest = useRef(0);
+    const mountedRef = useRef(false);
+    const lastAutoKeyRef = useRef<string | null>(null);
     const [error, setError] = useState<string | null>(null);
 
-    // Big-Loop #7: 接受 ?term= 预填(从文档枢纽的实体 chip 穿梭过来)
     const searchParams = useSearchParams();
+    const rawTerm = searchParams.get('term');
+    const rawDepth = searchParams.get('depth');
     useEffect(() => {
-        const t = searchParams.get('term');
-        const d = searchParams.get('depth');
-        if (t) {
-            setTerm(t);
-            if (d) setDepth(Number(d));
-        }
-    }, [searchParams]);
+        mountedRef.current = true;
+        return () => { mountedRef.current = false; };
+    }, []);
 
-    const lookup = async (requestedTerm: string) => {
+    const lookup = useCallback(async (requestedTerm: string, requestedDepth: number) => {
         const query = requestedTerm.trim();
         if (!query) return;
         const requestId = ++latestRequest.current;
-        setPending({ term: query, depth });
+        const current = () => mountedRef.current && requestId === latestRequest.current;
+        setPending({ term: query, depth: requestedDepth });
         setError(null);
         setData(null);
         try {
-            const result = await fetchEntityGraph(query, depth);
-            if (requestId === latestRequest.current) setData(result);
+            const result = await fetchEntityGraph(query, requestedDepth);
+            if (current()) setData(result);
         } catch (err: unknown) {
-            if (requestId === latestRequest.current) {
+            if (current()) {
                 setError(err instanceof Error ? err.message : String(err));
             }
         } finally {
-            if (requestId === latestRequest.current) setPending(null);
+            if (current()) setPending(null);
         }
-    };
+    }, []);
+
+    useEffect(() => {
+        const query = rawTerm?.trim();
+        const hops = parseDepth(rawDepth);
+        if (!query) {
+            latestRequest.current++;
+            lastAutoKeyRef.current = null;
+            setPending(null);
+            setData(null);
+            setError(null);
+            setTerm(rawTerm === null ? '5G技术' : '');
+            setDepth(hops);
+            return;
+        }
+        const key = JSON.stringify([query, hops]);
+        if (lastAutoKeyRef.current === key) return;
+        lastAutoKeyRef.current = key;
+        setTerm(query);
+        setDepth(hops);
+        void lookup(query, hops);
+    }, [rawTerm, rawDepth, lookup]);
     const submitting = pending?.term === term.trim() && pending.depth === depth;
 
     return (
@@ -80,7 +105,7 @@ function EntityGraphContent() {
 
             {/* Search bar */}
             <Card className="mb-5">
-                <form onSubmit={e => { e.preventDefault(); void lookup(term); }} className="flex flex-wrap items-center gap-2.5 p-3">
+                <form onSubmit={e => { e.preventDefault(); void lookup(term, depth); }} className="flex flex-wrap items-center gap-2.5 p-3">
                     <input
                         value={term}
                         onChange={e => setTerm(e.target.value)}
@@ -89,7 +114,7 @@ function EntityGraphContent() {
                     />
                     <select
                         value={depth}
-                        onChange={e => setDepth(Number(e.target.value))}
+                        onChange={e => setDepth(parseDepth(e.target.value))}
                         className={`${INPUT_CLS} cursor-pointer`}
                         aria-label="跳数"
                     >
@@ -131,7 +156,7 @@ function EntityGraphContent() {
                                     <button
                                         key={nb}
                                         type="button"
-                                        onClick={() => { setTerm(nb); void lookup(nb); }}
+                                        onClick={() => { setTerm(nb); void lookup(nb, depth); }}
                                         className="cursor-pointer rounded-full border border-accent/25 bg-accent-soft px-3 py-1 text-xs font-medium text-accent-ink transition-colors hover:bg-accent/15"
                                     >
                                         {nb}

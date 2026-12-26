@@ -639,15 +639,123 @@ ANSWER_SYSTEM = """你是一个专业的技术文档助理，服务于港口智�
 1. 严格基于提供的文档内容，不要添加文档中没有的信息
 2. 回答要准确、专业，保持原文的技术术语
 3. 每个关键信息点后面必须附带引用标注，格式: [文档标题 · 章节名]
-4. 在回答末尾统一列出"📎 来源"，包含文档 ID、标题、相关章节
+4. 正文结束后直接收尾，严禁自行在末尾列出“📎 来源”、“引用来源”或“文档 ID”汇总清单，来源信息由系统统一自动附加。
 
-如果文档内容不足以回答问题，明确说明"现有文档中未找到充分信息"。"""
+如果文档内容不足以回答问题，请在开头直接说明"现有文档中未找到充分信息"，不要编造信息或附带引用标注。"""
+
+SOURCE_SECTION_HEADER = "📎 **引用来源:**"
+CANDIDATE_SECTION_HEADER = "🔎 **检索候选（未支持上述问题，仅供参考）:**"
+INSUFFICIENT_EVIDENCE_PHRASES = (
+    "现有文档中未找到充分信息", "文档中未找到充分信息", "未找到充分信息", "未找到相关信息",
+    "未找到相关依据", "没有找到充分信息", "没有找到相关信息", "现有文档中无相关信息",
+    "现有文档中未包含", "提供的文档中未包含", "参考文档中未提及",
+)
+PURE_POINTER_CUES = (
+    "详见", "参见", "请见", "请参阅", "请查阅", "查阅", "请参考", "请查看", "可参考", "可查看",
+    "查看", "参考资料", "参考文档", "相关文档", "相关资料", "文档如下", "资料如下", "来源如下",
+    "如下所示", "列示如下", "附后", "见下文", "见下", "仅供参考",
+)
+REFUSAL_DISCLAIMER_CUES = PURE_POINTER_CUES + (
+    "主要涉及", "主要讨论", "主要介绍", "主要描述", "仅包含", "仅涉及", "仅提及", "未包含",
+    "未提及", "不包含", "不涉及", "无相关", "无关", "未找到", "没有找到", "不足以回答",
+    "无法确定", "无法回答",
+)
+FILLER_PREFIXES = (
+    "抱歉", "对不起", "很抱歉", "您好", "你好", "另外", "此外", "注", "说明", "具体内容",
+    "具体信息", "详细信息", "内容", "信息", "文档", "资料",
+)
+_SYSTEM_FOOTER = re.compile(
+    r"\n\n---\n(?:" + re.escape(SOURCE_SECTION_HEADER) + "|" + re.escape(CANDIDATE_SECTION_HEADER)
+    + r")(?:\n- (?:\[[^\n\]]+\]|`[^\n`]+`) 《[^\n]+》)+\s*$"
+)
+_INLINE_CITATION = re.compile(r"\[([^\]]+?)\s*·\s*([^\]]+)\]|(\[\d+\])")
+
+
+def _format_source_lines(used_docs: list[dict]) -> list[str]:
+    lines = []
+    for doc in used_docs:
+        doc_id = doc["id"]
+        label = f"`{doc_id}`" if doc_id.isdigit() else f"[{doc_id}]"
+        lines.append(f"- {label} 《{doc.get('title') or doc_id}》")
+    return lines
+
+
+def strip_system_source_footer(text: str) -> str:
+    """只移除确切的文末系统区块，正文中的格式示例仍属于回答。"""
+    return _SYSTEM_FOOTER.sub("", text)
+
+
+def _extract_valid_inline_citations(text: str, used_docs: list[dict]) -> list[str]:
+    valid_refs = {f"[{i + 1}]" for i in range(len(used_docs))}
+    valid_titles = {d.get("title") or d["id"] for d in used_docs if d.get("title") or d.get("id")}
+    return [m[0] for m in _INLINE_CITATION.finditer(text)
+            if m[3] in valid_refs or (m[1] and m[1].strip() in valid_titles and m[2].strip())]
+
+
+def _remove_tokens(text, tokens):
+    for token in sorted(set(tokens), key=len, reverse=True):
+        text = text.replace(token, "")
+    return text
+
+
+def _strip_citation_and_title_tokens(clause: str, used_docs: list[dict]) -> str:
+    text = _remove_tokens(clause, _extract_valid_inline_citations(clause, used_docs))
+    text = _remove_tokens(text, (d[k] for d in used_docs for k in ("title", "id") if d.get(k)))
+    text = re.sub(r"^\s*\d+[.、)]\s*", "", text)
+    return _remove_tokens(re.sub(r"[\W_]+", "", text), FILLER_PREFIXES)
+
+
+def _normalize_answer(text):
+    return re.sub(r"[\s*`~>#]+", "", text)
+
+
+def _is_substantive_cited_clause(clause, used_docs):
+    norm = _normalize_answer(clause)
+    return (bool(_extract_valid_inline_citations(clause, used_docs))
+            and not any(cue in norm for cue in INSUFFICIENT_EVIDENCE_PHRASES + REFUSAL_DISCLAIMER_CUES)
+            and len(_strip_citation_and_title_tokens(clause, used_docs)) >= 6)
+
+
+def _is_pure_pointer_or_title_clause(clause, used_docs):
+    norm = _normalize_answer(clause)
+    if any(cue in norm for cue in PURE_POINTER_CUES):
+        remaining = _strip_citation_and_title_tokens(_remove_tokens(clause, PURE_POINTER_CUES), used_docs)
+        if len(remaining) < 4:
+            return True
+    return (bool(_extract_valid_inline_citations(clause, used_docs))
+            and not _strip_citation_and_title_tokens(clause, used_docs))
+
+
+def classify_answer_evidence(answer_text: str, used_docs: list[dict] | None = None) -> str:
+    """按正文和实际注入的文档分类。无候选与异常由调用方单独标记。"""
+    if not answer_text or not answer_text.strip():
+        return "empty_response"
+    docs = used_docs or []
+    norm_full = _normalize_answer(answer_text)
+    clauses = [c for c in re.split(r"[。！？；\n]+", answer_text) if re.search(r"[^\W_]", c)]
+    if not clauses:
+        return "supported"
+    lead = norm_full if len(norm_full) <= 300 else norm_full[:240]
+    if any(phrase in lead for phrase in INSUFFICIENT_EVIDENCE_PHRASES):
+        if any(_is_substantive_cited_clause(c, docs) for c in clauses):
+            return "supported"
+        return "insufficient_evidence"
+    if (_extract_valid_inline_citations(answer_text, docs)
+            and all(_is_pure_pointer_or_title_clause(c, docs) for c in clauses)):
+        return "insufficient_evidence"
+    return "supported"
+
+
+def _record_evidence(output, status, docs):
+    if output is not None:
+        output.update(evidence_status=status, used_docs=docs)
 
 
 def layer3_answer(query: str, top_docs: list[dict],
                   client, model: str, index: dict,
                   contradictions: list[dict] | None = None,
-                  history: list[dict] | None = None, *, prepared_context=...) -> str:
+                  history: list[dict] | None = None, *, prepared_context=...,
+                  suppress_empty_sources=False, status_out=None) -> str:
     """Layer 3：基于精选文档全文生成最终回答(非流式,返回完整字符串)。
 
     Big-Loop #5: 委派给 layer3_answer_stream 并收集,保持单一真源。
@@ -657,6 +765,7 @@ def layer3_answer(query: str, top_docs: list[dict],
     return "".join(layer3_answer_stream(
         query, top_docs, client, model, index,
         contradictions=contradictions, history=history, prepared_context=prepared_context,
+        suppress_empty_sources=suppress_empty_sources, status_out=status_out,
     ))
 
 
@@ -695,7 +804,6 @@ def _build_layer3_context_detailed(query: str, top_docs: list[dict], index: dict
     """Return the prompt, sources and documents actually included, or None."""
     used_docs = []
     context_parts = []
-    sources = []
     total_chars = 0
     CHAR_BUDGET = 40000  # 约 25K token
 
@@ -708,7 +816,7 @@ def _build_layer3_context_detailed(query: str, top_docs: list[dict], index: dict
         try:
             full_text = load_full_text(doc_id)
             summary = load_summary_full(doc_id)
-        except (OSError, UnicodeError, yaml.YAMLError):
+        except (OSError, UnicodeError, yaml.YAMLError, KeyError):
             if active_snapshot():
                 raise PublishError("snapshot_corrupt") from None
             logger.warning("文档证据暂时不可读，跳过该项")
@@ -730,7 +838,6 @@ def _build_layer3_context_detailed(query: str, top_docs: list[dict], index: dict
         context_parts.append(snippet)
         total_chars += len(snippet)
         used_docs.append(doc)
-        sources.append(f"- [{doc_id}] 《{title}》")
 
     if not context_parts:
         return None
@@ -743,45 +850,50 @@ def _build_layer3_context_detailed(query: str, top_docs: list[dict], index: dict
         history_block = "\n\n【对话历史】(用于理解追问,勿重复其中信息)\n" + "\n".join(lines)
 
     user_prompt = f"查询问题: {query}{history_block}\n\n参考文档:{context}"
-    sources_section = "\n\n---\n📎 **引用来源:**\n" + "\n".join(sources)
+    sources_section = f"\n\n---\n{SOURCE_SECTION_HEADER}\n" + "\n".join(_format_source_lines(used_docs))
     return user_prompt, sources_section, used_docs
 
 
 def layer3_answer_stream(query: str, top_docs: list[dict],
                          client, model: str, index: dict,
                          contradictions: list[dict] | None = None,
-                         history: list[dict] | None = None, *, prepared_context=...):
+                         history: list[dict] | None = None, *, prepared_context=...,
+                         include_sources=True, suppress_empty_sources=False, status_out=None):
     """Layer 3 流式版(Big-Loop #5):逐 token yield 答案,末尾 yield 提示+来源。
 
     真流式:首 token 不等全生成(感知延迟从"总时长"降到"首 token")。
     无候选文档 → yield 提示并返回。
     Big-Loop #8: history 携带多轮对话,透传给 _build_layer3_context。
     """
-    built = (_build_layer3_context_detailed(query, top_docs, index, history=history)
-             if prepared_context is ... else prepared_context)
-    if built is None:
-        yield "⚠️ 未找到相关文档，请调整查询关键词或扩充知识库。"
-        return
+    try:
+        built = (_build_layer3_context_detailed(query, top_docs, index, history=history)
+                 if prepared_context is ... else prepared_context)
+        if built is None:
+            _record_evidence(status_out, "no_candidates", [])
+            yield "⚠️ 未找到相关文档，请调整查询关键词或扩充知识库。"
+            return
 
-    user_prompt, sources_section, top_docs = built
+        user_prompt, _, top_docs = built
+        enable_thinking = os.environ.get("ANSWER_ENABLE_THINKING", "false").lower() == "true"
+        answer_chunks = []
+        for token in llm_call_text_stream(
+            client, model, ANSWER_SYSTEM, user_prompt, enable_thinking=enable_thinking,
+        ):
+            answer_chunks.append(token)
+            yield token
 
-    # Big-Loop #5: Layer3 默认关思考(首 token ~0.4s,11x 提速)。
-    # 全文已 Stuffing,思考非必需;操作侧可设 ANSWER_ENABLE_THINKING=true 开回质量模式。
-    enable_thinking = os.environ.get("ANSWER_ENABLE_THINKING", "false").lower() == "true"
-
-    # 流式产出答案 token
-    for token in llm_call_text_stream(
-        client, model, ANSWER_SYSTEM, user_prompt, enable_thinking=enable_thinking,
-    ):
-        yield token
-
-    # 矛盾提示(附加,在来源前)
-    hint = _build_contradiction_hint(top_docs, contradictions)
-    if hint:
-        yield hint
-
-    # 来源
-    yield sources_section
+        status = classify_answer_evidence("".join(answer_chunks), top_docs)
+        _record_evidence(status_out, status, top_docs)
+        if status == "supported":
+            hint = _build_contradiction_hint(top_docs, contradictions)
+            if hint:
+                yield hint
+        if include_sources and not (status == "empty_response" and suppress_empty_sources):
+            header = CANDIDATE_SECTION_HEADER if status == "insufficient_evidence" else SOURCE_SECTION_HEADER
+            yield f"\n\n---\n{header}\n" + "\n".join(_format_source_lines(top_docs))
+    except Exception:
+        _record_evidence(status_out, "error", [])
+        raise
 
 
 def _build_contradiction_hint(top_docs: list[dict],
@@ -822,7 +934,8 @@ def _build_contradiction_hint(top_docs: list[dict],
 
 # ─── 主检索流程 ──────────────────────────────────────────────────────────────
 
-def search(query: str, client, verbose: bool = True, *, used_docs_out=None) -> str:
+def search(query: str, client, verbose: bool = True, *, used_docs_out=None,
+           evidence_status_out=None, suppress_empty_sources=False) -> str:
     if not active_snapshot():
         standalone = snapshot_for(BASE_DIR)
         if standalone:
@@ -830,10 +943,15 @@ def search(query: str, client, verbose: bool = True, *, used_docs_out=None) -> s
             from scripts.consistency import audit_context
             with bind_snapshot(standalone), bind_log_directory(standalone.base / "wiki"), audit_context(
                     base=standalone.base):
-                return search(query, client, verbose, used_docs_out=used_docs_out)
+                return search(query, client, verbose, used_docs_out=used_docs_out,
+                              evidence_status_out=evidence_status_out,
+                              suppress_empty_sources=suppress_empty_sources)
     search_model = os.environ.get("SEARCH_MODEL", "gpt-4o")
 
     # 加载全局索引
+    _record_evidence(evidence_status_out, "no_candidates", [])
+    if used_docs_out is not None:
+        used_docs_out.clear()
     snap = active_snapshot()
     if (snap and not snap.index["documents"]) or (not snap and not INDEX_FILE.exists()):
         return "⚠️ 知识库索引为空，请先运行 ingest.py 和 compile.py。"
@@ -868,27 +986,24 @@ def search(query: str, client, verbose: bool = True, *, used_docs_out=None) -> s
         for d in top_docs:
             print(f"  ✓ {d['id']}: {d.get('title','')}")
 
-    used_fallback = False
     if not top_docs:
-        top_docs = candidates[:3]
-        used_fallback = True
+        top_docs = select_layer2_fallback(candidates, query, limit=3, ontology=ontology)
 
     # Layer 3
     if verbose:
         print("[Layer 3] 生成精确回答...")
-    if snap or used_fallback:
-        context = _build_layer3_context_detailed(query, top_docs, index, require_nonempty_text=True)
-        top_docs = context[2] if context else []
-        if used_docs_out is not None:
-            used_docs_out.extend(top_docs)
+    context = _build_layer3_context_detailed(query, top_docs, index, require_nonempty_text=True)
+    top_docs = context[2] if context else []
+    if used_docs_out is not None:
+        used_docs_out.extend(top_docs)
+    options = dict(prepared_context=context, suppress_empty_sources=suppress_empty_sources,
+                   status_out=evidence_status_out)
     if snap:
         from scripts.consistency import load_contradictions, extract_effective_contradictions
         answer = "".join(layer3_answer_stream(query, top_docs, client, search_model, index,
-            contradictions=extract_effective_contradictions(load_contradictions()), prepared_context=context))
-    elif used_fallback:
-        answer = layer3_answer(query, top_docs, client, search_model, index, prepared_context=context)
+            contradictions=extract_effective_contradictions(load_contradictions()), **options))
     else:
-        answer = layer3_answer(query, top_docs, client, search_model, index)
+        answer = layer3_answer(query, top_docs, client, search_model, index, **options)
 
     from scripts.logger import _DEFAULT_GLOBAL_LOGGER, _log_directory, bind_log_directory, global_logger
     used_docs = ", ".join(d["id"] for d in top_docs)

@@ -17,11 +17,38 @@ import { Card } from '@/components/ui/Card';
 import { Badge, STATUS_BADGE_VARIANT, STATUS_BADGE_LABEL } from '@/components/ui/Badge';
 import { cn } from '@/lib/utils';
 
-export interface RelatedDoc {
-    doc_id: string;
-    title?: string;
+interface Relation {
     type: string;
     confidence?: number;
+}
+
+export interface RelatedDoc extends Relation {
+    doc_id: string;
+    title?: string;
+    relations?: Relation[];
+}
+
+export function aggregateRelatedDocs(items: RelatedDoc[], currentDocId?: string): RelatedDoc[] {
+    const groups = new Map<string, { title: string; relations: Map<string, Relation> }>();
+    for (const item of items) {
+        const id = item.doc_id;
+        if (id === currentDocId) continue;
+        const group = groups.get(id) ?? { title: id, relations: new Map<string, Relation>() };
+        if (group.title === id && item.title?.trim()) group.title = item.title.trim();
+        for (const rel of item.relations?.length ? item.relations : [item]) {
+            const previous = group.relations.get(rel.type);
+            const confidence = Number.isFinite(rel.confidence) ? rel.confidence : undefined;
+            if (!previous || (confidence !== undefined
+                && (previous.confidence === undefined || confidence > previous.confidence))) {
+                group.relations.set(rel.type, { type: rel.type, confidence });
+            }
+        }
+        groups.set(id, group);
+    }
+    return [...groups].map(([doc_id, group]) => {
+        const relations = [...group.relations.values()];
+        return { doc_id, title: group.title, ...relations[0], relations };
+    });
 }
 
 export interface DocContradiction {
@@ -54,6 +81,7 @@ const TYPE_LABEL: Record<string, string> = {
     supplements: '补充关联',
     contradicts: '矛盾冲突',
     related_to: '相关',
+    relates_to: '相关',
 };
 
 function SectionTitle({ icon: Icon, children, tone }: {
@@ -101,6 +129,7 @@ export default function DocHub({
     }
 
     const terms = (doc.ontology_terms ?? []).filter(t => t && t.length >= 2);
+    const neighbors = aggregateRelatedDocs(relatedDocs, doc.id);
     const status = doc.status ?? 'raw';
     // 矛盾里"另一方"的文档 id(去掉当前 doc)
     const otherInContradiction = (c: DocContradiction) =>
@@ -229,9 +258,9 @@ export default function DocHub({
             {/* 关联文档面板 */}
             <Card className="mb-4 p-5">
                 <SectionTitle icon={Link2}>关联文档</SectionTitle>
-                {graphMismatch ? <p className="text-xs text-ink-3">关联文档待同步</p> : relatedDocs.length > 0 ? (
+                {graphMismatch ? <p className="text-xs text-ink-3">关联文档待同步</p> : neighbors.length > 0 ? (
                     <div className="flex flex-col gap-2">
-                        {relatedDocs.map(rd => (
+                        {neighbors.map(rd => (
                             <Link
                                 key={rd.doc_id}
                                 href={`/wiki/${rd.doc_id}`}
@@ -241,9 +270,14 @@ export default function DocHub({
                                 <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-ink">
                                     {rd.title || rd.doc_id}
                                 </span>
-                                <span className="shrink-0 rounded-full bg-subtle px-2 py-0.5 font-mono text-[10px] text-ink-2">
-                                    {TYPE_LABEL[rd.type] || rd.type}
-                                    {rd.confidence ? ` · ${(rd.confidence * 100).toFixed(0)}%` : ''}
+                                <span className="flex max-w-[65%] flex-wrap justify-end gap-1">
+                                    {rd.relations?.map(rel => (
+                                        <span key={`${rd.doc_id}:${rel.type}`}
+                                            className="rounded-full bg-subtle px-2 py-0.5 font-mono text-[10px] text-ink-2">
+                                            {TYPE_LABEL[rel.type] || rel.type}
+                                            {rel.confidence !== undefined ? ` · ${(rel.confidence * 100).toFixed(0)}%` : ''}
+                                        </span>
+                                    ))}
                                 </span>
                             </Link>
                         ))}

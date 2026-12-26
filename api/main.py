@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import json
 import logging
 import os
@@ -830,15 +831,24 @@ async def health(request: Request):
     E005 Task 8:追加 ready 布尔与粗粒度 service_mode;不暴露 reason、job、
     路径或 PID(设计 §19)。liveness 永远 200,不受业务门禁影响。
     """
-    # 文档数
+    # 快照预检本身可能触发门禁，此后再读取就绪状态。
+    runtime = _endpoint_runtime(request)
     snap = None
     try:
-        runtime = _endpoint_runtime(request)
         snap = _request_snapshot(runtime)
-        index = snap.index if snap else _load_index()
+        index = snap.index if snap is not None else _load_index()
         doc_count = len(index.get("documents", []))
     except Exception:
         doc_count = 0
+    service_mode = _current_service_mode(request.app)
+    total_docs = doc_count
+    if snap is not None:
+        total_docs = sum(1 for s in snap.documents.values() if s.get("status") != "deleted")
+    elif runtime is not None and service_mode == "ready":
+        try:
+            total_docs = len(_load_document_catalog())
+        except Exception:
+            total_docs = doc_count
 
     # LLM 是否配置(不检查有效性,只看 Key 是否存在)
     llm_configured = bool(os.environ.get("OPENAI_API_KEY", "").strip())
@@ -855,11 +865,11 @@ async def health(request: Request):
     except Exception:
         ontology_loaded = False
 
-    service_mode = _current_service_mode(request.app)
-
     return {
         "status": "ok",
         "doc_count": doc_count,
+        "searchable_doc_count": doc_count,
+        "total_docs": total_docs,
         "llm_configured": llm_configured,
         "jieba_loaded": jieba_loaded,
         "ontology_loaded": ontology_loaded,
@@ -1186,8 +1196,24 @@ def _live_conflicts(request: Request):
         return extract_effective_contradictions(load_contradictions())
 
 
+def _accepts_explicit_kwarg(fn, name):
+    try:
+        param = inspect.signature(fn).parameters.get(name)
+    except (TypeError, ValueError):
+        return False
+    return param is not None and param.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+
+
+def _filter_optional_kwargs(fn, native_fn, optional):
+    if fn is native_fn:
+        return optional
+    return {key: value for key, value in optional.items() if _accepts_explicit_kwarg(fn, key)}
+
+
 def _context_for_stream(query, docs, index, projected, history=None, *, verify_evidence=False):
-    if not active_snapshot() and not verify_evidence:
+    if not (active_snapshot() or verify_evidence or layer3_answer_stream is _search_module.layer3_answer_stream
+            or _accepts_explicit_kwarg(layer3_answer_stream, "prepared_context")):
         return docs, projected, {}
     built = _search_module._build_layer3_context_detailed(
         query, docs, index, history, require_nonempty_text=True)
@@ -1197,47 +1223,87 @@ def _context_for_stream(query, docs, index, projected, history=None, *, verify_e
     return used, conflicts, {"prepared_context": built}
 
 
+def _source_payload(docs):
+    return [{"doc_id": d["id"], "title": d.get("title") or d["id"]} for d in docs]
+
+
+def _stream_evidence(chunks, status, docs):
+    emitted_text = "".join(chunks)
+    pure_body = _search_module.strip_system_source_footer(emitted_text)
+    evidence = (status["evidence_status"] if "evidence_status" in status
+                else _search_module.classify_answer_evidence(pure_body, docs))
+    return evidence, pure_body != emitted_text
+
+
+def _snapshot_corruption(snap, error):
+    return (snap is not None and isinstance(error, PublishError)
+            and str(error) in ("snapshot_corrupt", "publish_corrupt"))
+
+
+def _stream_conflicts(request, snap):
+    if snap is None:
+        return None
+    try:
+        return _live_conflicts(request)
+    except PublishError as exc:
+        if _snapshot_corruption(snap, exc):
+            _recovery_error(_endpoint_runtime(request))
+        raise
+
+
+def _stream_failure(request, snap, error, message):
+    if _snapshot_corruption(snap, error):
+        runtime = _endpoint_runtime(request)
+        if runtime is not None:
+            runtime.readiness.mark_recovery_required("publish_corrupt")
+    return _search_error_message(error, message)
+
+
 async def search_endpoint(request: SearchQuery, http_request: Request):
     try:
         client = get_llm_client()
         base = _audit_base(http_request)
         with audit_context(base=base), bind_log_directory(base / "wiki"):
-            used = []
-            if active_snapshot() or search is _search_module.search:
-                answer = search(request.query, client, verbose=False, used_docs_out=used)
-            else:
-                answer = search(request.query, client, verbose=False)
-            if active_snapshot() or used:
-                return {"answer": answer, "sources": [
-                    {"doc_id": d["id"], "title": d.get("title") or d["id"]} for d in used]}
-        # Extract source doc_ids from answer text
-        import re
+            used, status = [], {}
+            options = _filter_optional_kwargs(search, _search_module.search, dict(
+                used_docs_out=used, evidence_status_out=status, suppress_empty_sources=True))
+            answer = search(request.query, client, verbose=False, **options)
+            if active_snapshot() or "used_docs_out" in options or "evidence_status_out" in options:
+                docs = status.get("used_docs", used)
+                evidence = status.get("evidence_status")
+                if evidence is None:
+                    evidence = (_stream_evidence([answer], status, docs)[0] if docs else "no_candidates")
+                sources = _source_payload(docs) if evidence in ("supported", "insufficient_evidence") else []
+                return {"answer": answer, "sources": sources, "evidence_status": evidence}
+        # 仅保留旧版非结构化检索实现的兼容分支。
         source_ids = list({m for m in re.findall(r'\[?(doc_\w+)\]?', answer)})
         index = _load_index()
         id_to_title = {d["id"]: d.get("title", d["id"]) for d in index.get("documents", [])}
         sources = [{"doc_id": sid, "title": id_to_title.get(sid)} for sid in source_ids]
         return {"answer": answer, "sources": sources}
-    except PublishError:
-        _recovery_error(_endpoint_runtime(http_request))
     except Exception as e:
-        return {"answer": _search_error_message(e, "搜索服务暂时不可用"), "sources": []}
+        if _snapshot_corruption(active_snapshot(), e):
+            _recovery_error(_endpoint_runtime(http_request))
+        return {"answer": _search_error_message(e, "搜索服务暂时不可用"),
+                "sources": [], "evidence_status": "error"}
 
 # ─── GET /api/v1/search/stream (SSE) ─────────────────────────────────────────
 
 async def search_stream(q: str, http_request: Request):
     """SSE streaming search endpoint used by the Search page."""
     snap = active_snapshot()
-    projected = _live_conflicts(http_request) if snap else None
+    projected = _stream_conflicts(http_request, snap)
 
     async def generate():
+        yield {"data": json.dumps({"type": "thought", "step": 1, "protocol": "search_stream_v2",
+                                   "message": "🔍 初筛候选文档(BM25+本体扩展)..."})}
+        failure_message = "检索失败"
         try:
             client = get_llm_client()
             index = _load_index()
             # Big-Loop #1: 本体查询扩展(缺失则降级纯 BM25)
             ontology = _load_ontology()
 
-            # 落地增强:分步 thought 事件,让用户看到检索进度(消除 14-21s 干等焦虑)
-            yield {"data": json.dumps({"type": "thought", "step": 1, "message": f"🔍 初筛候选文档(BM25+本体扩展)..."})}
             # Layer 1
             candidates = layer1_filter(q, index, top_k=20, ontology=ontology)
             if not candidates:
@@ -1265,31 +1331,34 @@ async def search_stream(q: str, http_request: Request):
                 yield {"data": json.dumps({"delta": "⚠️ 未找到相关文档，请调整检索词。"})}
                 yield {"data": "[DONE]"}
                 return
-            # Emit sources as delta header
-            id_to_title = {d["id"]: d.get("title") or d["id"] for d in top_docs}
-            source_ids = [d["id"] for d in top_docs]
-            sources_line = "📎 **来源：** " + " | ".join(
-                f"`{sid}` {id_to_title.get(sid, '')}" for sid in source_ids
-            )
-            yield {"data": json.dumps({"delta": sources_line + "\n\n"})}
 
             # Layer 3 - 真流式(Big-Loop #5:layer3_answer_stream 逐 token)
             yield {"data": json.dumps({"type": "thought", "step": 3, "message": "✍️ 生成精确回答并注入原文引用..."})}
-            try:
-                # Big-Loop #3: 加载已知矛盾,Top 文档间有矛盾 → 回答附 ⚠️ 提示
-                contradictions = projected_hits if projected is not None else _live_conflicts(http_request)
-                model = os.environ.get("SEARCH_MODEL", "gpt-4o")
-                for token in layer3_answer_stream(
-                    q, top_docs, client, model, index, contradictions=contradictions, **extra,
-                ):
-                    yield {"data": json.dumps({"delta": token})}
-            except Exception as e:
-                yield {"data": json.dumps({"delta": "\n\n" + _search_error_message(e, "生成回答时出错")})}
+            failure_message = "生成回答时出错"
+            contradictions = projected_hits if projected is not None else _live_conflicts(http_request)
+            model = os.environ.get("SEARCH_MODEL", "gpt-4o")
+            stream_status, emitted_chunks = {}, []
+            extra.update(_filter_optional_kwargs(layer3_answer_stream, _search_module.layer3_answer_stream,
+                dict(include_sources=False, suppress_empty_sources=True, status_out=stream_status)))
+            for token in layer3_answer_stream(
+                q, top_docs, client, model, index, contradictions=contradictions, **extra,
+            ):
+                emitted_chunks.append(token)
+                yield {"data": json.dumps({"delta": token})}
 
-            yield {"data": "[DONE]"}
+            evidence, already_has_footer = _stream_evidence(emitted_chunks, stream_status, top_docs)
+            sources = [] if evidence == "empty_response" else _source_payload(top_docs)
+            yield {"data": json.dumps({"type": "source", "evidence_status": evidence, "sources": sources})}
+            if not already_has_footer and evidence != "empty_response":
+                label = (_search_module.CANDIDATE_SECTION_HEADER if evidence == "insufficient_evidence"
+                         else "📎 **来源：**")
+                entries = " | ".join(f"`{s['doc_id']}` {s['title']}" for s in sources)
+                yield {"data": json.dumps({"section": "sources", "delta": f"\n\n{label} {entries}"})}
         except Exception as e:
-            yield {"data": json.dumps({"delta": _search_error_message(e, "检索失败")})}
-            yield {"data": "[DONE]"}
+            message = _stream_failure(http_request, snap, e, failure_message)
+            yield {"data": json.dumps({"type": "error", "code": "stream_error"})}
+            yield {"data": json.dumps({"delta": "\n\n" + message})}
+        yield {"data": "[DONE]"}
 
     return EventSourceResponse(bound_stream(generate(), snap))
 
@@ -1300,9 +1369,10 @@ async def qa_stream(request: QAQuery, http_request: Request):
     Emits: thought, source, entity, delta, done events.
     """
     snap = active_snapshot()
-    projected = _live_conflicts(http_request) if snap else None
+    projected = _stream_conflicts(http_request, snap)
 
     async def generate():
+        failure_message = "服务异常"
         try:
             client = get_llm_client()
             index = _load_index()
@@ -1382,23 +1452,27 @@ async def qa_stream(request: QAQuery, http_request: Request):
             yield {"data": json.dumps({"type": "thought", "step": 3, "message": "✍️ 生成精确回答并注入原文引用..."})}
 
             # Step 6: Stream answer (Big-Loop #5: 真流式透传 token,首 token 立即可见)
-            try:
-                # Big-Loop #3: 加载已知矛盾,Top 文档间有矛盾 → 回答附 ⚠️ 提示
-                contradictions = projected_hits if projected is not None else _live_conflicts(http_request)
-                for token in layer3_answer_stream(
-                    request.query, top_docs, client, model, index,
-                    contradictions=contradictions, history=request.history, **extra,
-                ):
-                    if token:
-                        yield {"data": json.dumps({"type": "delta", "text": token})}
-            except Exception as e:
-                yield {"data": json.dumps({"type": "delta", "text": "\n\n" + _search_error_message(e, "生成回答失败")})}
-
-            yield {"data": json.dumps({"type": "done"})}
+            failure_message = "生成回答失败"
+            contradictions = projected_hits if projected is not None else _live_conflicts(http_request)
+            stream_status, emitted_chunks = {}, []
+            extra.update(_filter_optional_kwargs(layer3_answer_stream, _search_module.layer3_answer_stream,
+                dict(suppress_empty_sources=True, status_out=stream_status)))
+            for token in layer3_answer_stream(
+                request.query, top_docs, client, model, index,
+                contradictions=contradictions, history=request.history, **extra,
+            ):
+                if token:
+                    emitted_chunks.append(token)
+                    yield {"data": json.dumps({"type": "delta", "text": token})}
+            evidence, _ = _stream_evidence(emitted_chunks, stream_status, top_docs)
+            if evidence in ("insufficient_evidence", "empty_response"):
+                yield {"data": json.dumps({"type": "source", "citations": []})}
+                yield {"data": json.dumps({"type": "entity", "ids": []})}
 
         except Exception as e:
-            yield {"data": json.dumps({"type": "delta", "text": _search_error_message(e, "服务异常")})}
-            yield {"data": json.dumps({"type": "done"})}
+            message = _stream_failure(http_request, snap, e, failure_message)
+            yield {"data": json.dumps({"type": "delta", "text": "\n\n" + message})}
+        yield {"data": json.dumps({"type": "done"})}
 
     return EventSourceResponse(bound_stream(generate(), snap))
 

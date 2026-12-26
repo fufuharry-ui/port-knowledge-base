@@ -55,7 +55,7 @@ def _no_v2_markers(base, cfg):
     from api.publish_store import PUB, RECEIPTS
     validate_v2_transaction_dir(base, cfg.transaction_dir)
     require(not any(present(base / name) for name in (
-        INTENT, LOCAL, STAGING_INTENT, CLEANUP_INTENT, PUB, RECEIPTS))
+        PUB, RECEIPTS, INTENT, LOCAL, STAGING_INTENT, CLEANUP_INTENT))
         and not present(cfg.transaction_dir / EXTERNAL)
         and not list((base / ".runtime").glob("bootstrap-seed-*")), "legacy_write_forbidden")
 
@@ -149,6 +149,8 @@ def present(path):
         path.lstat()
     except FileNotFoundError:
         return False
+    except NotADirectoryError:
+        raise PublishError("not_a_directory") from None
     require(not redirected(path), "redirected_evidence")
     return True
 

@@ -76,6 +76,32 @@ def test_zero_writes_even_before_lock(tmp_path, marker, monkeypatch):
     assert before == (set(tmp_path.rglob("*")), snapshot(tmp_path))
 
 
+def test_non_directory_published_marker_blocks_before_child_probe(tmp_path, monkeypatch):
+    import errno
+    from pathlib import Path
+    from scripts import doc_admin
+
+    base = tmp_path / "base"
+    monkeypatch.setenv("COMPILE_TRANSACTION_DIR", str(tmp_path / "external"))
+    put(base / "meta/published", {})
+    put(base / "raw/a.meta.yaml", {"id": "a", "status": "raw"})
+    child = base / binding.LOCAL
+    original_lstat = Path.lstat
+
+    def lstat(path):
+        if path == child:
+            raise NotADirectoryError(errno.ENOTDIR, "Not a directory", str(path))
+        return original_lstat(path)
+
+    monkeypatch.setattr(Path, "lstat", lstat)
+    before = set(tmp_path.rglob("*")), snapshot(tmp_path)
+    with pytest.raises(binding.PublishError, match="^not_a_directory$"):
+        binding.present(child)
+    with pytest.raises(binding.PublishError, match="^legacy_write_forbidden$"):
+        doc_admin.prepare_doc_compile("a", base)
+    assert before == (set(tmp_path.rglob("*")), snapshot(tmp_path))
+
+
 def test_all_legacy_writes_block_even_with_forged_environment(tmp_path, monkeypatch):
     from scripts import compile, relate, rebuild_ontology, doc_admin, ingest
     from api.publish_transactions import bootstrap

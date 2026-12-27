@@ -187,22 +187,39 @@ def test_c18_windows_preread_parent_and_no_delete(site, monkeypatch):
 @pytest.mark.skipif(os.name == "nt", reason="POSIX dir_fd contract")
 @pytest.mark.parametrize("target", ["base", "raw", "file"])
 def test_c18_posix_drift_between_open_and_read(site, monkeypatch, target):
+    import shutil
+
     _, base = site
-    with w._V1PhysicalRoot(base) as root:
-        original = os.fstat
+    path = {"base": base, "raw": base / "raw", "file": base / "raw/a.txt"}[target]
+    moved = path.parent / f"{path.name}.old"
+    assert not os.path.lexists(moved)
+    target_file_id = w._posix_id(os.lstat(base / "raw/a.txt"))
+    swapped = []
+    original = os.fstat
+    fdopen_mock = Mock(side_effect=AssertionError)
 
-        def swap(fd):
-            st = original(fd)
-            path = {"base": base, "raw": base / "raw", "file": base / "raw/a.txt"}[target]
-            path.rename(path.with_suffix(".old"))
+    def swap(fd):
+        st = original(fd)
+        if not swapped and w._posix_id(st) == target_file_id:
+            swapped.append(True)
+            path.rename(moved)
             path.touch() if target == "file" else path.mkdir()
-            return st
+        return st
 
-        monkeypatch.setattr(os, "fstat", swap)
-        monkeypatch.setattr(os, "fdopen", Mock(side_effect=AssertionError))
-        with pytest.raises(ValueError):
-            root.read("raw", "a.txt", 100)
-        os.fdopen.assert_not_called()
+    try:
+        with w._V1PhysicalRoot(base) as root:
+            with monkeypatch.context() as mp:
+                mp.setattr(os, "fstat", swap)
+                mp.setattr(os, "fdopen", fdopen_mock)
+                with pytest.raises(ValueError):
+                    root.read("raw", "a.txt", 100)
+            assert swapped == [True]
+            fdopen_mock.assert_not_called()
+    finally:
+        if moved.is_dir():
+            shutil.rmtree(moved)
+        elif moved.is_file():
+            moved.unlink()
 
 
 @pytest.mark.parametrize("status", ["compiled", "legacy_raw", "legacy_error", "deleted"])

@@ -1,5 +1,6 @@
 import {
     API_BASE, ApiError, type WorkspaceAuditSummary, type WorkspaceDocument, type WorkspaceOverviewData,
+    type WorkspaceEvidenceRequest, type WorkspaceEvidenceSection, type WorkspaceEvidenceData, type WorkspaceContext,
     type WorkspaceRef, type WorkspaceSourceItem, type WorkspaceTurnRequest,
 } from './api';
 
@@ -78,7 +79,9 @@ export interface WorkspaceResult {
     text: string;
     source: Source;
 }
-export type Progress = { type: 'thought'; step: number; message: string } | { type: 'delta'; text: string; trust: string };
+export type Progress = Pick<Meta, 'type' | 'library_mode' | 'generation_id'> |
+    Pick<Route, 'type' | 'level' | 'single_doc_focus'> |
+    { type: 'thought'; step: number; message: string } | { type: 'delta'; text: string; trust: string };
 
 type Obj = Record<string, unknown>;
 const obj = (x: unknown): x is Obj => !!x && typeof x === 'object' && !Array.isArray(x);
@@ -287,6 +290,7 @@ export function createWorkspaceTurn(request: WorkspaceTurnRequest, progress?: (e
             if (x.type !== 'meta' || x.protocol !== 'workspace_stream_v1' || !named(x.turn_id) ||
                 x.turn_id.length > 64 || !validMode(x)) return false;
             meta = x as unknown as Meta;
+            progress?.({ type: 'meta', library_mode: meta.library_mode, generation_id: meta.generation_id });
             return true;
         }
         if (x.type === 'error') {
@@ -296,6 +300,7 @@ export function createWorkspaceTurn(request: WorkspaceTurnRequest, progress?: (e
         if (!route) {
             if (x.type !== 'route' || !validRoute(x, origReq)) return false;
             route = x;
+            progress?.({ type: 'route', level: x.level, single_doc_focus: x.single_doc_focus });
             return true;
         }
         if (x.type === 'done') {
@@ -391,4 +396,273 @@ export async function streamWorkspaceTurn(request: WorkspaceTurnRequest, signal:
         signal.removeEventListener('abort', stop);
         reader.releaseLock();
     }
+}
+
+const space = /[ \t\r\n\f\v\u00a0\u3000]+/g;
+const numberPrefix = /^(?:第[零〇一二三四五六七八九十百千万两0-9]+[章节篇条部分卷]|[（(][一二三四五六七八九十百0-9]+[）)]|[一二三四五六七八九十百]+[、.．)]|[0-9]+(?:\.[0-9]+)*(?:[、.．)]|[ \t\u3000]+)|[0-9]+(?:\.[0-9]+)+)/;
+const norm = (s: string) => s.replace(space, '').toLowerCase();
+const stripNum = (s: string) => norm(s.replace(space, ' ').trim().replace(numberPrefix, ''));
+
+export function matchEvidenceSection(rows: WorkspaceEvidenceSection[], query = '') {
+    const full = norm(query);
+    for (const key of [norm, stripNum]) {
+        const target = key(query);
+        const hits = rows.filter(row => target && key(row.title) === target);
+        if (hits.length) return { match: hits[0], ambiguous: hits.length > 1 };
+    }
+    const hits = [...full].length >= 2 ? rows.filter(row => norm(row.title).includes(full)) : [];
+    return { match: hits.length === 1 ? hits[0] : null, ambiguous: hits.length > 1 };
+}
+
+export function validWorkspaceEvidence(x: unknown, expectedReq: WorkspaceEvidenceRequest): x is WorkspaceEvidenceData {
+    if (/[<>:"*?|]|\.$/.test(expectedReq.doc_id) || /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?$/i.test(expectedReq.doc_id) ||
+        (expectedReq.ver !== undefined && (!version(expectedReq.ver) || expectedReq.ver.length > 16)) ||
+        (expectedReq.cid !== undefined && (!compile(expectedReq.cid) || expectedReq.cid.length > 16)) ||
+        (expectedReq.section !== undefined && (!named(expectedReq.section) || [...expectedReq.section].length > 120 ||
+            /[\x00-\x1f\x7f]/.test(expectedReq.section))) ||
+        !obj(x) || !validMode(x) || !doc(x.doc) || x.doc.doc_id !== expectedReq.doc_id ||
+        x.content_kind !== 'extracted_text' || !count(x.total_chars) || !bool(x.body_available) ||
+        x.body_available !== (x.body_sha256 !== null) ||
+        (x.body_sha256 !== null && (!str(x.body_sha256) || !/^[a-f0-9]{64}$/.test(x.body_sha256))) ||
+        (!x.body_available && x.total_chars !== 0)) return false;
+    const d = x.doc, total = x.total_chars, v2 = x.library_mode === 'v2_active';
+    if (x.summary !== null && (!obj(x.summary) || !str(x.summary.abstract) ||
+        x.summary.trust !== (v2 ? 'compiled_artifact' : 'v1_compat'))) return false;
+    if (v2) {
+        if (!version(d.doc_version_id) || !bool(x.original_present) || total > 20_000_000 ||
+            !one(d.status, ['compiled', 'legacy_raw', 'legacy_error']) || d.searchable !== (d.status === 'compiled') ||
+            (d.searchable ? !compile(d.compile_id) || !x.summary : d.compile_id !== null || x.summary !== null) ||
+            (!x.body_available && d.status !== 'legacy_error')) return false;
+    } else if (d.doc_version_id !== null || d.compile_id !== null || x.original_present !== null ||
+        total > 10_485_760 || one(d.status, ['deleted', 'legacy_raw', 'legacy_error'])) return false;
+
+    const vm = expectedReq.ver === undefined ? null : expectedReq.ver === d.doc_version_id;
+    const cm = expectedReq.cid === undefined ? null : expectedReq.cid === d.compile_id;
+    const required = [vm === false && 'version_changed', cm === false && 'compile_changed',
+        !d.searchable && 'doc_not_searchable', !x.body_available && 'focus_doc_body_unavailable'].filter(str);
+    if (x.requested_ver_matched !== vm || x.requested_cid_matched !== cm ||
+        !Array.isArray(x.notices) || x.notices.length !== required.length ||
+        !x.notices.every(n => obj(n) && n.doc_id === d.doc_id && one(n.code, required)) ||
+        !distinct(x.notices.map(n => n.code))) return false;
+
+    const section = (s: unknown): s is WorkspaceEvidenceSection => obj(s) && named(s.title) &&
+        [...s.title].length <= 120 && !/[\x00-\x1f\x7f-\x9f]/.test(s.title) &&
+        count(s.char_start) && count(s.char_end) && s.char_start + [...s.title].length <= s.char_end && s.char_end <= total;
+    if (!list(x.sections, 200, section) || !bool(x.sections_truncated) ||
+        (x.sections_truncated && x.sections.length !== 200) ||
+        !x.sections.every((s, i, rows) => !i || s.char_start > rows[i - 1].char_end)) return false;
+    const { match, ambiguous } = matchEvidenceSection(x.sections, expectedReq.section);
+    const marked = x.matched_section;
+    if (x.section_ambiguous !== ambiguous || (match ? !section(marked) || marked.title !== match.title ||
+        marked.char_start !== match.char_start || marked.char_end !== match.char_end : marked !== null)) return false;
+
+    const start = expectedReq.offset ?? match?.char_start ?? 0, limit = expectedReq.limit ?? 10000;
+    const expSliceChars = Math.max(0, Math.min(total - start, limit));
+    const expHasMore = start + expSliceChars < total;
+    const expNextOffset = expHasMore ? start + expSliceChars : null;
+    return count(start) && start <= 20_000_000 && count(limit) && limit >= 1000 && limit <= 50000 &&
+        x.offset === start && x.limit === limit && x.slice_chars === expSliceChars &&
+        str(x.body_slice) && [...x.body_slice].length === expSliceChars &&
+        x.has_more === expHasMore && x.next_offset === expNextOffset;
+}
+
+type Generation = Pick<Meta, 'library_mode' | 'generation_id'>;
+export function newObservation() {
+    return {
+        latest_generation_seq: 0, latest_observed_generation: null as Generation | null,
+        max_v2_generation_num: BigInt(0), latest_invalidation_seq: 0, generation_changed_after_audit: false,
+        latest_audit_issued_seq: 0, pending_audit_probe_seq: 0, latest_completed_audit_seq: 0,
+        audit_invalidated: false,
+    };
+}
+export type AuditObservation = ReturnType<typeof newObservation>;
+const genNum = (gen: Generation) => BigInt(gen.generation_id?.slice(1) ?? '0');
+const sameGen = (a: Generation | null, b: Generation) =>
+    a?.library_mode === b.library_mode && a.generation_id === b.generation_id;
+
+function latchGenerationInvalidation(obs: AuditObservation, seq: number) {
+    obs.generation_changed_after_audit = true;
+    obs.latest_invalidation_seq = Math.max(obs.latest_invalidation_seq, seq);
+}
+
+export function recordGenerationObservation(obs: AuditObservation, issuedSeq: number, gen: Generation) {
+    const num = genNum(gen);
+    if (gen.library_mode === 'v2_active' && num < obs.max_v2_generation_num) {
+        // A newer ordinary turn cannot hide an older, post-audit rollback.
+        if (issuedSeq > obs.latest_completed_audit_seq) latchGenerationInvalidation(obs, issuedSeq);
+        return;
+    }
+    const higher = num > obs.max_v2_generation_num;
+    if (higher) obs.max_v2_generation_num = num;
+    if (!sameGen(obs.latest_observed_generation, gen) &&
+        (higher || issuedSeq > obs.latest_completed_audit_seq)) latchGenerationInvalidation(obs, issuedSeq);
+    if (issuedSeq >= obs.latest_generation_seq) {
+        obs.latest_generation_seq = issuedSeq;
+        obs.latest_observed_generation = { library_mode: gen.library_mode, generation_id: gen.generation_id };
+    }
+}
+
+export function beginAuditObservation(obs: AuditObservation, seq: number, req: WorkspaceTurnRequest) {
+    const mode = req.context?.mode_hint ?? 'auto';
+    if (!/稽核|一致性|冲突|矛盾/.test(req.query)) return;
+    if (mode === 'direct') obs.latest_audit_issued_seq = seq;
+    if (mode === 'auto' && !req.context?.compare_doc_ids?.length) obs.pending_audit_probe_seq = seq;
+}
+
+export function observeRoute(obs: AuditObservation, seq: number, level: Route['level']) {
+    if (seq !== obs.pending_audit_probe_seq) return;
+    obs.pending_audit_probe_seq = 0;
+    if (level === 'L0') obs.latest_audit_issued_seq = Math.max(seq, obs.latest_audit_issued_seq);
+}
+
+export function finishAuditObservation(obs: AuditObservation, seq: number, result?: WorkspaceResult) {
+    if (obs.pending_audit_probe_seq === seq) {
+        obs.pending_audit_probe_seq = 0;
+        obs.latest_audit_issued_seq = Math.max(seq, obs.latest_audit_issued_seq);
+    }
+    if (seq !== obs.latest_audit_issued_seq) return;
+    const card = result?.components.find(c => c.component === 'audit_status_card');
+    if (!result || !card || !validComponent({ ...card }, result.meta) || result.route.level !== 'L0' ||
+        seq < obs.latest_generation_seq || seq < obs.latest_invalidation_seq ||
+        !sameGen(obs.latest_observed_generation, result.meta) || genNum(result.meta) < obs.max_v2_generation_num) {
+        obs.audit_invalidated = true;
+        return;
+    }
+    obs.latest_completed_audit_seq = seq;
+    obs.audit_invalidated = false;
+    obs.generation_changed_after_audit = false;
+}
+
+export type AuditQualification = 'verified_clean' | 'unverified' | 'restored_history' | 'generation_changed' | 'superseded';
+export const auditLabels: Record<AuditQualification, string> = {
+    verified_clean: '已核实，未发现冲突', unverified: '尚不能确认无冲突', restored_history: '历史记录，需重新查证',
+    generation_changed: '知识库代际变化，需重新查证', superseded: '本次稽核已失效或正在重验',
+};
+
+export type StoredTurn = WorkspaceResult & { question: string; context: WorkspaceContext };
+export type DisplayTurn = StoredTurn & { origin: 'live' | 'restored'; issuedSeq?: number };
+
+export function auditQualification(turn: DisplayTurn, obs: AuditObservation): AuditQualification {
+    if (turn.origin !== 'live' || !turn.issuedSeq) return 'restored_history';
+    if (obs.generation_changed_after_audit || !sameGen(obs.latest_observed_generation, turn.meta)) return 'generation_changed';
+    if (obs.audit_invalidated || obs.pending_audit_probe_seq || turn.issuedSeq !== obs.latest_audit_issued_seq ||
+        turn.issuedSeq !== obs.latest_completed_audit_seq) return 'superseded';
+    const card = turn.components.find(c => c.component === 'audit_status_card');
+    return card && validComponent({ ...card }, turn.meta) && card.data.summary.clean_verified ? 'verified_clean' : 'unverified';
+}
+
+export function toWorkspaceContext(focus: WorkspaceRef | null, term: string, compare: WorkspaceRef[],
+                                   mode: WorkspaceContext['mode_hint']): WorkspaceContext {
+    return {
+        mode_hint: mode, doc_id: focus?.doc_id, doc_version_id: focus?.doc_version_id ?? undefined,
+        compile_id: focus?.compile_id ?? undefined, term: term.trim() || undefined,
+        compare_doc_ids: compare.map(d => d.doc_id),
+        compare_versions: Object.fromEntries(compare.filter(d => d.doc_version_id).map(d => [d.doc_id, d.doc_version_id!])),
+        compare_compile_ids: Object.fromEntries(compare.filter(d => d.compile_id).map(d => [d.doc_id, d.compile_id!])),
+    };
+}
+
+function validContext(c: unknown): c is WorkspaceContext {
+    if (!obj(c) || !Object.keys(c).every(k => ['mode_hint', 'doc_id', 'doc_version_id', 'compile_id', 'term',
+        'compare_doc_ids', 'compare_versions', 'compare_compile_ids'].includes(k))) return false;
+    const ids = c.compare_doc_ids ?? [];
+    if (!list(ids, 4, docId) || !distinct(ids) || c.compare_doc_ids === null) return false;
+    const map = (x: unknown, valid: (v: unknown) => boolean) => x === undefined ||
+        (obj(x) && Object.keys(x).every(id => ids.includes(id) && Object.hasOwn(x, id) && valid(x[id])));
+    return (c.mode_hint === undefined || one(c.mode_hint, ['auto', 'direct', 'qa', 'compare'])) &&
+        (c.doc_id === undefined || docId(c.doc_id)) &&
+        (c.term === undefined || (str(c.term) && [...c.term].length <= 120)) &&
+        (c.doc_version_id === undefined || (!!c.doc_id && version(c.doc_version_id))) &&
+        (c.compile_id === undefined || (!!c.doc_id && compile(c.compile_id))) &&
+        map(c.compare_versions, version) && map(c.compare_compile_ids, compile);
+}
+
+// Mirror _resolve for all roles of a document together. A notice may serve both roles.
+function validResolution(turn: StoredTurn) {
+    const { route, context: ctx, components, source, meta } = turn;
+    const { notices, resolved_context: resolved, level } = route;
+    const has = (code: string, id: string | null = null) => notices.some(n => n.code === code && n.doc_id === id);
+    if (!distinct(notices.map(n => JSON.stringify([n.code, n.doc_id])))) return false;
+    const ids = resolved.explicit_compare_valid_ids, explicit = resolved.has_explicit_compare;
+    const mode = ctx.mode_hint ?? 'auto';
+    const shortage = has('compare_target_invalid_or_insufficient');
+    const matrix = components.find(c => c.component === 'doc_comparison_matrix');
+    if (level === 'L0' || mode === 'qa' || mode === 'direct') {
+        if (shortage) return false;
+    } else if (explicit) {
+        if (shortage !== (ids.length < 2)) return false;
+    } else {
+        if (matrix && (matrix.data.docs.length < 2 || shortage)) return false;
+        if (mode === 'compare' && level === 'L1' && !shortage) return false;
+        if (shortage && (route.single_doc_focus || (level === 'L2' && source.evidence_status !== 'no_candidates') ||
+            source.sources.length > 1)) return false;
+    }
+    const docs: WorkspaceRef[] = [...source.sources, ...(matrix?.data.docs ?? [])];
+    for (const c of components) {
+        if ('doc' in c.data) {
+            if (!c.data.doc.searchable) return false;
+            docs.push(c.data.doc);
+        }
+    }
+    const own = (m: Record<string, string> | undefined, id: string) => m && Object.hasOwn(m, id) ? m[id] : undefined;
+    const candidates = new Set([...(ctx.compare_doc_ids ?? []), ...(ctx.doc_id ? [ctx.doc_id] : [])]);
+    for (const id of candidates) {
+        const focus = id === ctx.doc_id, compared = ctx.compare_doc_ids?.includes(id);
+        const missing = has('doc_missing', id), unavailable = has('doc_not_searchable', id);
+        const valid = !missing && !unavailable;
+        const known = docs.filter(d => d.doc_id === id);
+        if ((missing && unavailable) || (focus && valid !== (resolved.doc_id === id)) ||
+            (compared && valid !== ids.includes(id)) || (!valid && known.length) ||
+            (focus && !valid && level === 'L0' && components.length)) return false;
+        if (has('focus_doc_body_unavailable', id) && (!valid || mode === 'qa' || level !== 'L1' ||
+            source.evidence_status !== 'no_candidates' ||
+            !(route.single_doc_focus ? focus : explicit && ids.length === 1 && ids[0] === id))) return false;
+        if (level === 'L1' && mode !== 'qa' && (route.single_doc_focus && focus ||
+            explicit && ids.length === 1 && ids[0] === id) && source.evidence_status === 'no_candidates' &&
+            !has('focus_doc_body_unavailable', id)) return false;
+        for (const key of ['doc_version_id', 'compile_id'] as const) {
+            const isVersion = key === 'doc_version_id';
+            const requested = [focus ? ctx[key] : undefined, own(isVersion ? ctx.compare_versions : ctx.compare_compile_ids, id)].filter(str);
+            const changed = has(isVersion ? 'version_changed' : 'compile_changed', id);
+            if (missing || !requested.length) {
+                if (changed) return false;
+                continue;
+            }
+            if (meta.library_mode === 'v1' || (unavailable && !isVersion)) {
+                if (!changed) return false;
+            } else if (known.length) {
+                if (known.some(d => requested.some(v => v !== d[key]) !== changed)) return false;
+            } else if (new Set(requested).size > 1 && !changed) return false;
+        }
+    }
+    return true;
+}
+
+function shape(value: unknown, keys: string[]): value is Obj {
+    return obj(value) && Object.keys(value).length === keys.length && keys.every(k => Object.hasOwn(value, k));
+}
+
+export function validStoredTurn(x: unknown): x is DisplayTurn {
+    if (!obj(x) || ![Object.prototype, null].includes(Object.getPrototypeOf(x))) return false;
+    const keys = ['question', 'context', 'meta', 'route', 'components', 'text', 'source'];
+    if (!keys.every(k => Object.hasOwn(x, k)) || !Object.keys(x).every(k => k === 'origin' || keys.includes(k)) ||
+        !named(x.question) || [...x.question].length > 4000 || !validContext(x.context) || !str(x.text) ||
+        !shape(x.meta, ['type', 'protocol', 'turn_id', 'library_mode', 'generation_id']) || x.meta.type !== 'meta' ||
+        !shape(x.route, ['type', 'level', 'single_doc_focus', 'resolved_context', 'notices']) || x.route.type !== 'route' ||
+        !shape(x.route.resolved_context, ['doc_id', 'term', 'has_explicit_compare', 'explicit_compare_valid_ids']) ||
+        !Array.isArray(x.route.notices) || !x.route.notices.every(n => shape(n, ['code', 'doc_id'])) ||
+        !shape(x.source, ['type', 'sources', 'evidence_status']) || x.source.type !== 'source' ||
+        !Array.isArray(x.components) || x.components.length > 1 ||
+        !x.components.every(c => shape(c, ['type', 'component', 'data', 'trust']) && c.type === 'component')) return false;
+    const replay = createWorkspaceTurn({ query: x.question, context: x.context });
+    replay.push(x.meta);
+    replay.push(x.route);
+    for (const item of x.components) replay.push(item);
+    if (x.text) replay.push({ type: 'delta', text: x.text, trust: x.route.level === 'L0' ? 'direct_tool' : 'llm_analysis' });
+    replay.push(x.source);
+    replay.push({ type: 'done', completed: true });
+    const result = replay.finish();
+    if (!result || !validResolution({ ...result, question: x.question, context: x.context })) return false;
+    x.origin = 'restored';
+    return true;
 }

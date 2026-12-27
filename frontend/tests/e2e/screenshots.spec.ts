@@ -1,12 +1,10 @@
 /**
  * tests/e2e/screenshots.spec.ts — Big-Loop #2 设计证据:全页面截图(mocked)
  * 与 api/main.py 真实契约对齐的 mock,覆盖全部 10 条路由的关键视觉状态。
- * 产物:../UAT测试日志/20260725/screenshots/*.png
+ * 截图仅保存在当前测试的输出目录。
  */
 import { test, expect, type Page } from '@playwright/test';
 import path from 'path';
-
-const SHOTS = path.join(__dirname, '..', '..', '..', 'UAT测试日志', '20260725', 'screenshots');
 
 const MOCK_WIKI_INDEX = {
     total_docs: 3,
@@ -113,6 +111,21 @@ async function mockAll(page: Page) {
     await page.route('**/api/v1/entity-graph*', r => r.fulfill({ json: MOCK_ENTITY_GRAPH }));
     await page.route('**/api/v1/consistency', r => r.fulfill({ json: { ...MOCK_CONSISTENCY, effective_contradictions: MOCK_CONSISTENCY.contradictions } }));
     await page.route('**/api/v1/docs/**', r => r.fulfill({ json: MOCK_WIKI_INDEX.documents[0] }));
+    await page.route('**/api/v1/docs/*/versions', r => r.fulfill({ status: 404, json: { detail: 'document_missing' } }));
+    await page.route('**/api/v1/workspace/overview', r => r.fulfill({ json: {
+        library_mode: 'v1', generation_id: null, service_mode: 'ready', write_busy: null,
+        total_docs: 3, searchable_doc_count: 2,
+        recent_docs: MOCK_WIKI_INDEX.documents.map(d => ({
+            doc_id: d.id, title: d.title, doc_version_id: null, compile_id: null, status: d.status,
+            searchable: d.status === 'compiled', source_type: 'txt', ingested_at: d.ingested_at, char_count: d.char_count,
+        })),
+        audit: {
+            run_id: 'demo', run_status: 'completed', archived_run_status: 'completed', disk_state: 'confirmed',
+            persisted: true, publish_confirmed: true, input_current: true, candidates_total: 3, candidates_checked: 3,
+            judged_count: 3, failed_count: 0, pending_count: 0, total: 1, conflicts_count: 1,
+            effective_conflicts_count: 1, last_updated: '2026-07-25T10:05:00', clean_verified: false,
+        },
+    } }));
     await page.route('**/api/v1/search/stream*', r => r.fulfill({
         status: 200, headers: { 'Content-Type': 'text/event-stream' }, body: MOCK_SEARCH_SSE,
     }));
@@ -121,20 +134,23 @@ async function mockAll(page: Page) {
     }));
 }
 
-async function shot(page: Page, name: string) {
-    await page.screenshot({ path: path.join(SHOTS, `${name}.png`), fullPage: true });
-}
-
 test.describe('Big-Loop #2 设计证据:全页面截图', () => {
     test.beforeEach(async ({ page }) => {
         await mockAll(page);
         await page.setViewportSize({ width: 1440, height: 900 });
     });
 
-    test('capture all pages', async ({ page }) => {
+    test('capture all pages', async ({ page }, testInfo) => {
+        test.setTimeout(90_000);
+        const dir = testInfo.outputPath('screenshots');
+        const relative = path.relative(path.resolve(__dirname, '../../test-results'), dir);
+        expect(!!relative && !relative.startsWith('..') && !path.isAbsolute(relative)).toBe(true);
+        const shot = (target: Page, name: string) =>
+            target.screenshot({ path: path.join(dir, name + '.png'), fullPage: true });
         // 着陆页
         await page.goto('/');
         await expect(page.locator('h1')).toBeVisible();
+        await expect(page.getByText('有效冲突 1 项')).toBeVisible();
         await shot(page, '00-home');
 
         // 仪表盘(等挂载错落动画沉降)

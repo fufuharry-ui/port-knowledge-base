@@ -3,13 +3,14 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import gc
 import json
+import logging
 import queue
 import subprocess
 import sys
 import threading
 import time
 from types import SimpleNamespace as NS
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 from fastapi.testclient import TestClient
@@ -51,14 +52,37 @@ def snapshot(gen="G1"):
               documents={"a": dict(status="compiled", doc_version_id="V1", compile_id="C1")})
 
 
+@pytest.mark.parametrize("snap", [snapshot(), None], ids=["v2_active", "explicit_test"])
+def test_empty_base_url_embeds_without_shared_cache(snap, monkeypatch):
+    monkeypatch.setenv("EMBEDDING_API_KEY", "offline-secret")
+    monkeypatch.setenv("EMBEDDING_BASE_URL", "")
+    embed = Mock(return_value=[1, 2])
+    monkeypatch.setattr(s._CANONICAL_EMBEDDING_CLIENT, "get_embedding", embed)
+    cache_get = Mock(wraps=s._DOC_VEC_CACHE.get)
+    monkeypatch.setattr(s._DOC_VEC_CACHE, "get", cache_get)
+
+    with bind_snapshot(snap):
+        for _ in range(2):
+            engine = s.VectorEngine(DOCS, cache_scope=("test",) if snap is None else None)
+            assert engine.client.base_url == ""
+            assert engine.search("q") == {"a": pytest.approx(1)}
+            assert len(s._DOC_VEC_CACHE) == 0
+    assert embed.call_args_list == [call("q"), call("body")] * 2
+    cache_get.assert_not_called()
+
+
 @pytest.mark.parametrize("url", ["ftp://secret", "http:///secret", "https://secret@host", "http://host?secret",
-                                 "http://host#secret", "https://u:secret@host", "https://[secret", "http://h:bad"])
+                                 "http://host#secret", "https://u:secret@host", "https://[secret", "http://h:bad",
+                                 "   ", None, b""])
 def test_endpoint_preflight_no_call_or_log(url, caplog):
     c = canonical()
     c.base_url = url
     assert s.VectorEngine(DOCS, c).search("q") == {}
     c.get_embedding.assert_not_called()
-    assert "secret" not in caplog.text and caplog.records
+    assert "secret" not in caplog.text
+    assert caplog.record_tuples == [
+        ("scripts.search", logging.WARNING, "Embedding 服务地址不合法，已跳过向量检索")
+    ]
 
 
 def test_conflict_precedes_query_and_real_namespace():

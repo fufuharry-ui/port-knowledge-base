@@ -424,9 +424,12 @@ class VectorEngine:
                                              for k in ("doc_version_id", "compile_id")):
                     raise CacheScopeConflict("candidate_version_conflict")
         endpoint = None
+        empty_base_url = False
         if type(self.client) is _CANONICAL_EMBEDDING_CLIENT:
-            endpoint = _safe_endpoint(self.client.base_url)
-            if not endpoint:
+            base_url = self.client.base_url
+            empty_base_url = type(base_url) is str and base_url == ""
+            endpoint = _safe_endpoint(base_url)
+            if not endpoint and not empty_base_url:
                 logger.warning("Embedding 服务地址不合法，已跳过向量检索")
                 return {}
 
@@ -448,7 +451,8 @@ class VectorEngine:
         if not query_vec:
             return {}
         dim = len(query_vec)
-        namespace = self._namespace(endpoint)
+        # An empty URL still exercises client fallback, but must not share vectors in either namespace.
+        namespace = None if empty_base_url else self._namespace(endpoint)
         scores = {}
         for doc in self.docs:
             _check_cancelled(cancel_event)

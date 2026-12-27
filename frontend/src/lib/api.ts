@@ -508,3 +508,80 @@ export async function fetchDocVersions(docId: string, signal?: AbortSignal): Pro
 export async function fetchJobStatus(jobId: string, signal?: AbortSignal): Promise<JobStatusResponse> {
     return handleResponse(await fetch(`${API_BASE}/api/v1/jobs/${encodeURIComponent(jobId)}`, { signal }));
 }
+
+export interface WorkspaceAuditSummary {
+    run_id: string | null;
+    run_status: AuditState;
+    archived_run_status: AuditState | null;
+    persisted: boolean | null;
+    publish_confirmed: boolean | null;
+    disk_state: 'unchanged' | 'confirmed' | 'replaced_unverified' | 'unreadable' | null;
+    input_current: boolean | null;
+    candidates_total: number | null;
+    candidates_checked: number | null;
+    judged_count: number | null;
+    failed_count: number | null;
+    pending_count: number | null;
+    total: number | null;
+    conflicts_count: number | null;
+    effective_conflicts_count: number | null;
+    last_updated: string | null;
+    clean_verified: boolean;
+}
+
+export interface WorkspaceRef {
+    doc_id: string;
+    doc_version_id: string | null;
+    compile_id: string | null;
+}
+
+export interface WorkspaceSourceItem extends WorkspaceRef {
+    title: string;
+}
+
+export interface WorkspaceDocument extends WorkspaceSourceItem {
+    ingested_at: string | null;
+    char_count: number | null;
+    source_type: string | null;
+    searchable: boolean;
+    status: string;
+}
+
+export interface WorkspaceOverviewData {
+    library_mode: 'v1' | 'v2_active';
+    generation_id: string | null;
+    service_mode: 'ready' | 'recovery_required';
+    write_busy: boolean | null;
+    total_docs: number;
+    searchable_doc_count: number;
+    audit: WorkspaceAuditSummary;
+    recent_docs: WorkspaceDocument[];
+}
+
+export interface WorkspaceContext {
+    doc_id?: string;
+    doc_version_id?: string;
+    compile_id?: string;
+    term?: string;
+    mode_hint?: 'auto' | 'direct' | 'qa' | 'compare';
+    compare_doc_ids?: string[];
+    compare_versions?: Record<string, string>;
+    compare_compile_ids?: Record<string, string>;
+}
+
+export interface WorkspaceTurnRequest {
+    query: string;
+    history?: Array<{ role: 'user' | 'assistant'; content: string }>;
+    context?: WorkspaceContext;
+}
+
+export function workspaceHref(doc: Pick<DocMeta, 'id' | 'doc_version_id' | 'compile_id'>) {
+    const params = new URLSearchParams({ doc: doc.id });
+    if (doc.doc_version_id) params.set('ver', doc.doc_version_id);
+    if (doc.compile_id) params.set('cid', doc.compile_id);
+    return `/workspace?${params}`;
+}
+
+export async function fetchWorkspaceOverview(signal?: AbortSignal): Promise<WorkspaceOverviewData> {
+    return handleResponse(await fetch(`${API_BASE}/api/v1/workspace/overview`, { signal, cache: 'no-store' }));
+}

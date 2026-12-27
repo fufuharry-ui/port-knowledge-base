@@ -1744,6 +1744,17 @@ def create_app(
     app.post("/api/v1/lint")(lint_endpoint)
     app.get("/api/v1/consistency")(consistency_get)
     app.post("/api/v1/consistency")(consistency_run)
+
+    from api.workspace_orchestrator import WorkspaceDependencies, register_workspace
+
+    def workspace_dependencies():
+        return WorkspaceDependencies(
+            BASE_DIR, _runtime_base_dir, _endpoint_runtime, _current_service_mode, _stream_failure,
+            _load_index, _load_document_catalog, graph_data, _load_ontology, get_llm_client,
+            layer1_filter, layer2_score, layer3_answer_stream,
+        )
+
+    register_workspace(app, workspace_dependencies)
     return app
 
 

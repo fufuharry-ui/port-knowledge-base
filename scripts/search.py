@@ -10,16 +10,21 @@ scripts/search.py — 渐进式三层检索脚本
   python scripts/search.py  （进入交互模式）
 """
 
+import hashlib
+import inspect
+import itertools
 import json
 import logging
 import math
-from collections import Counter
+from collections import Counter, OrderedDict
 from contextlib import nullcontext
 import os
 import re
 import sys
 import time
 import threading
+import weakref
+from urllib.parse import urlsplit
 from datetime import timezone, timedelta
 from pathlib import Path
 
@@ -29,13 +34,44 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from api.publish_reader import active_snapshot, check_output, snapshot_for, bind_snapshot
 from api.publish_binding import PublishError
+from scripts.embedding_client import EmbeddingClient as _CANONICAL_EMBEDDING_CLIENT
 
 
 class CacheScopeConflict(PublishError):
     pass
 
 
-_CACHE_LOCK = threading.Lock()
+class WorkspaceCancelled(RuntimeError):
+    pass
+
+
+def _check_cancelled(cancel_event):
+    if cancel_event is not None and cancel_event.is_set():
+        raise WorkspaceCancelled()
+
+
+def _sleep_cancellable(seconds, cancel_event):
+    if cancel_event is None:
+        time.sleep(seconds)
+    elif cancel_event.wait(seconds):
+        raise WorkspaceCancelled()
+
+
+def _optional_args(fn, **values):
+    """Old adapters may implement only the original signature."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return {}
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return values
+    return {k: v for k, v in values.items() if k in params
+            and params[k].kind != inspect.Parameter.POSITIONAL_ONLY}
+
+
+# Allocations inside cache operations can trigger cyclic GC. A weakref cleanup
+# then runs on the same thread and must be able to re-enter this lock.
+_CACHE_LOCK = threading.RLock()
 
 if __package__:
     from .model_errors import is_quota_error
@@ -90,7 +126,8 @@ def llm_call_text(client, model, system, user, retries=3):
             time.sleep(5 * (attempt + 1))
 
 
-def llm_call_text_stream(client, model, system, user, retries=3, enable_thinking=True):
+def llm_call_text_stream(client, model, system, user, retries=3, enable_thinking=True, *,
+                         cancel_event=None, retry_after_first_token=True):
     """流式返回文本 token 的 generator(Big-Loop #5)。
 
     真流式:逐 token yield,首 token 不等全生成。
@@ -98,9 +135,12 @@ def llm_call_text_stream(client, model, system, user, retries=3, enable_thinking
     可关思考(首 token ~0.4s,实测提速 11x,核心答案质量保留——Context Stuffing
     已喂全文,思考非必需)。非 qwen3 模型该参数被忽略(extra_body 透传)。
     """
+    _check_cancelled(cancel_event)
+    emitted_any = False
     last_err = None
     extra_body = {"enable_thinking": enable_thinking}
     for attempt in range(retries):
+        _check_cancelled(cancel_event)
         try:
             resp = client.chat.completions.create(
                 model=model,
@@ -110,25 +150,38 @@ def llm_call_text_stream(client, model, system, user, retries=3, enable_thinking
                 stream=True,
                 extra_body=extra_body,
             )
+            _check_cancelled(cancel_event)
             for chunk in resp:
+                _check_cancelled(cancel_event)
                 if not getattr(chunk, "choices", None):
                     continue
                 delta = chunk.choices[0].delta
                 content = getattr(delta, "content", None)
                 if content:
+                    _check_cancelled(cancel_event)
                     yield content
+                    emitted_any = True
+                    _check_cancelled(cancel_event)
+            _check_cancelled(cancel_event)
             return  # 流式成功完成
         except Exception as e:
-            if is_quota_error(e):
+            if isinstance(e, PublishError):
+                raise
+            _check_cancelled(cancel_event)
+            if isinstance(e, WorkspaceCancelled):
+                raise
+            if is_quota_error(e) or (emitted_any and not retry_after_first_token):
                 raise
             last_err = e
             if attempt < retries - 1:
-                time.sleep(5 * (attempt + 1))
+                _sleep_cancellable(5 * (attempt + 1), cancel_event)
     raise last_err if last_err else RuntimeError("stream failed")
 
 
-def llm_call_json(client, model, system, user, retries=3, enable_thinking=True):
+def llm_call_json(client, model, system, user, retries=3, enable_thinking=True, *, cancel_event=None):
+    _check_cancelled(cancel_event)
     for attempt in range(retries):
+        _check_cancelled(cancel_event)
         try:
             resp = client.chat.completions.create(
                 model=model,
@@ -138,11 +191,17 @@ def llm_call_json(client, model, system, user, retries=3, enable_thinking=True):
                 temperature=0.1,
                 extra_body={"enable_thinking": enable_thinking},
             )
+            _check_cancelled(cancel_event)
             return json.loads(resp.choices[0].message.content)
         except Exception as e:
+            if isinstance(e, PublishError):
+                raise
+            _check_cancelled(cancel_event)
+            if isinstance(e, WorkspaceCancelled):
+                raise
             if is_quota_error(e) or attempt == retries - 1:
                 raise
-            time.sleep(5 * (attempt + 1))
+            _sleep_cancellable(5 * (attempt + 1), cancel_event)
 
 
 # ─── Layer 1：BM25 关键词粗筛 ────────────────────────────────────────────────
@@ -151,7 +210,8 @@ class BM25Engine:
     def __init__(self, docs: list[dict]):
         self.docs = docs
         
-    def search(self, query: str) -> dict[str, float]:
+    def search(self, query: str, *, cancel_event=None) -> dict[str, float]:
+        _check_cancelled(cancel_event)
         import jieba
         query_tokens = list(jieba.cut_for_search(query))
         query_tokens = [t for t in query_tokens if len(t.strip()) > 1]
@@ -160,6 +220,7 @@ class BM25Engine:
             
         scores = {}
         for doc in self.docs:
+            _check_cancelled(cancel_event)
             text = doc.get("text", doc.get("abstract_short", ""))
             terms = doc.get("ontology_terms", [])
             score = 0.0
@@ -189,38 +250,230 @@ def bm25_score(query_tokens: list[str], doc_terms: list[str], doc_abstract: str)
     return score
 
 
+_DOC_VEC_CACHE = OrderedDict()
+_DOC_VEC_INFLIGHT = {}
+_DOC_VEC_CACHE_EPOCH = 0
+_EXPLICIT_CLIENT_TOKENS: dict[int, tuple[weakref.ReferenceType, int]] = {}
+_CLIENT_SEQUENCE = itertools.count(1)
+
+
+def _doc_vec_cache_reset():
+    global _DOC_VEC_CACHE_EPOCH
+    with _CACHE_LOCK:
+        _DOC_VEC_CACHE_EPOCH += 1
+        _DOC_VEC_CACHE.clear()
+        for event in _DOC_VEC_INFLIGHT.values():
+            event.set()
+        _DOC_VEC_INFLIGHT.clear()
+
+
+def _client_token(client):
+    identity = id(client)
+
+    def forget(ref):
+        with _CACHE_LOCK:
+            current = _EXPLICIT_CLIENT_TOKENS.get(identity)
+            if current and current[0] is ref:
+                del _EXPLICIT_CLIENT_TOKENS[identity]
+
+    with _CACHE_LOCK:
+        entry = _EXPLICIT_CLIENT_TOKENS.get(identity)
+        if entry and entry[0]() is client:
+            return entry[1]
+        try:
+            ref = weakref.ref(client, forget)
+        except TypeError:
+            return None
+        token = next(_CLIENT_SEQUENCE)
+        _EXPLICIT_CLIENT_TOKENS[identity] = (ref, token)
+        return token
+
+
+def _validate_vector(raw, max_dim=4096):
+    if not isinstance(raw, (list, tuple)) or not 1 <= len(raw) <= max_dim:
+        return None
+    try:
+        if any(type(x) not in (int, float) or not math.isfinite(x) for x in raw):
+            return None
+    except OverflowError:
+        return None
+    return tuple(raw) if any(raw) else None
+
+
+def cosine_similarity(v1, v2):
+    if not v1 or len(v1) != len(v2):
+        return 0.0
+    # Scale before multiplication to keep finite inputs finite even at float limits.
+    a, b = max(map(abs, v1)), max(map(abs, v2))
+    if not a or not b:
+        return 0.0
+    x, y = [v / a for v in v1], [v / b for v in v2]
+    return math.fsum(i * j for i, j in zip(x, y)) / math.hypot(*x) / math.hypot(*y)
+
+
+def _safe_endpoint(value):
+    if not isinstance(value, str):
+        return None
+    endpoint = value.strip()
+    try:
+        parts = urlsplit(endpoint)
+        if (parts.scheme in ("http", "https") and parts.hostname
+                and parts.username is None and parts.password is None
+                and not parts.query and not parts.fragment
+                and not re.search(r"[\s\\?#\x00-\x1f\x7f]", endpoint)):
+            _ = parts.port  # Validate the optional port before making any request.
+            return endpoint.rstrip("/")
+    except ValueError:
+        pass
+    return None
+
+
+def _shared_vector(key, dim, produce, cancel_event):
+    if key is None:
+        return produce()
+    with _CACHE_LOCK:
+        epoch = _DOC_VEC_CACHE_EPOCH
+        cached = _DOC_VEC_CACHE.get(key)
+        if cached is not None and len(cached) == dim:
+            _DOC_VEC_CACHE.move_to_end(key)
+            _check_cancelled(cancel_event)
+            return cached
+        event = _DOC_VEC_INFLIGHT.get(key)
+        owner = event is None and len(_DOC_VEC_INFLIGHT) < 64
+        if owner:
+            event = _DOC_VEC_INFLIGHT[key] = threading.Event()
+    if event is None:
+        return produce()  # Saturation must not evict another producer's registration.
+    if not owner:
+        deadline = time.monotonic() + 12.0
+        while time.monotonic() < deadline:
+            _check_cancelled(cancel_event)
+            if event.wait(min(0.1, max(0.0, deadline - time.monotonic()))):
+                break
+        _check_cancelled(cancel_event)
+        with _CACHE_LOCK:
+            cached = _DOC_VEC_CACHE.get(key)
+            if epoch == _DOC_VEC_CACHE_EPOCH and cached is not None and len(cached) == dim:
+                _DOC_VEC_CACHE.move_to_end(key)
+                _check_cancelled(cancel_event)
+                return cached
+        return None
+    try:
+        vector = produce()
+        with _CACHE_LOCK:
+            _check_cancelled(cancel_event)
+            if vector is not None and epoch == _DOC_VEC_CACHE_EPOCH:
+                _DOC_VEC_CACHE[key] = vector
+                _DOC_VEC_CACHE.move_to_end(key)
+                if len(_DOC_VEC_CACHE) > 256:
+                    _DOC_VEC_CACHE.popitem(last=False)
+        return vector
+    finally:
+        with _CACHE_LOCK:
+            if _DOC_VEC_INFLIGHT.get(key) is event:
+                del _DOC_VEC_INFLIGHT[key]
+                event.set()
+
+
 class VectorEngine:
-    def __init__(self, docs: list[dict], client=None):
+    def __init__(self, docs: list[dict], client=None, *, cache_scope=None):
         self.docs = docs
+        self.snap = active_snapshot()
+        self.cache_scope = tuple(cache_scope) if cache_scope is not None else None
+        if self.snap is not None and self.cache_scope is not None and self.cache_scope != self.snap.cache_scope:
+            raise CacheScopeConflict("cache_scope_conflict")
         if client is None:
-            # E002: 默认保持严格 — EmbeddingClient 无 Key 时构造抛 RuntimeError,
-            # 由编排层(layer1_filter)决定降级;注入 client 时直接使用(可测试性)。
             from scripts.embedding_client import EmbeddingClient
             client = EmbeddingClient()
         self.client = client
-        self._doc_vecs: dict[str, list[float]] = {}
-        
-    def search(self, query: str) -> dict[str, float]:
-        def cosine_similarity(v1, v2):
-            dot = sum(a * b for a, b in zip(v1, v2))
-            mag1 = math.sqrt(sum(a * a for a in v1))
-            mag2 = math.sqrt(sum(b * b for b in v2))
-            if mag1 == 0 or mag2 == 0: return 0.0
-            return dot / (mag1 * mag2)
+        self._doc_vecs = {}
 
-        query_vec = self.client.get_embedding(query)
+    def _namespace(self, endpoint):
+        if self.snap is None:
+            if self.cache_scope is not None:
+                token = _client_token(self.client)
+                if token is not None:
+                    return ("explicit_test", self.cache_scope, token)
+        elif endpoint:
+            model, secret = self.client.model, self.client.api_key
+            if all(isinstance(v, str) and v.strip() for v in (model, secret)):
+                tenant = hashlib.sha256(b"pkb-vec-tenant-v1\0" + secret.encode()).hexdigest()
+                return ("v2", *self.snap.cache_scope, (endpoint, model, tenant))
+        return None
+
+    def _key(self, namespace, doc_id, text):
+        if not namespace:
+            return None
+        digest = hashlib.sha256(text.encode()).hexdigest()
+        if self.snap is None:
+            return (*namespace, doc_id, digest)
+        state = self.snap.documents.get(doc_id, {})
+        version, compile_id = state.get("doc_version_id"), state.get("compile_id")
+        if state.get("status") == "compiled" and all(isinstance(s, str) and s.strip()
+                                                     for s in (version, compile_id)):
+            return (*namespace, doc_id, version, compile_id, digest)
+        return None
+
+    def search(self, query: str, *, cancel_event=None) -> dict[str, float]:
+        _check_cancelled(cancel_event)
+        if self.snap is not None:
+            for doc in self.docs:
+                _check_cancelled(cancel_event)
+                state = self.snap.documents.get(doc["id"])
+                if state is not None and any(k in doc and doc[k] != state.get(k)
+                                             for k in ("doc_version_id", "compile_id")):
+                    raise CacheScopeConflict("candidate_version_conflict")
+        endpoint = None
+        empty_base_url = False
+        if type(self.client) is _CANONICAL_EMBEDDING_CLIENT:
+            base_url = self.client.base_url
+            empty_base_url = type(base_url) is str and base_url == ""
+            endpoint = _safe_endpoint(base_url)
+            if not endpoint and not empty_base_url:
+                logger.warning("Embedding 服务地址不合法，已跳过向量检索")
+                return {}
+
+        def embed(text):
+            _check_cancelled(cancel_event)
+            try:
+                raw = self.client.get_embedding(text)
+            except Exception as e:
+                if isinstance(e, PublishError):
+                    raise
+                _check_cancelled(cancel_event)
+                if isinstance(e, WorkspaceCancelled):
+                    raise
+                raise
+            _check_cancelled(cancel_event)
+            return _validate_vector(raw)
+
+        query_vec = embed(query)
+        if not query_vec:
+            return {}
+        dim = len(query_vec)
+        # An empty URL still exercises client fallback, but must not share vectors in either namespace.
+        namespace = None if empty_base_url else self._namespace(endpoint)
         scores = {}
         for doc in self.docs:
+            _check_cancelled(cancel_event)
             doc_id = doc["id"]
-            if doc_id not in self._doc_vecs:
-                doc_vec = doc.get("embedding")
-                if not doc_vec:
-                    text = doc.get("text", doc.get("abstract_short", ""))
-                    doc_vec = self.client.get_embedding(text) if text else []
-                self._doc_vecs[doc_id] = doc_vec
-            doc_vec = self._doc_vecs[doc_id]
-            if doc_vec:
-                scores[doc_id] = cosine_similarity(query_vec, doc_vec)
+            vec = _validate_vector(doc.get("embedding"))
+            if not vec or len(vec) != dim:
+                text = doc.get("text", doc.get("abstract_short", ""))
+                if not isinstance(text, str) or not text.strip():
+                    continue
+                key = self._key(namespace, doc_id, text)
+                local = (key, doc_id, text, dim)
+                if local not in self._doc_vecs:
+                    def produce():
+                        value = embed(text)
+                        return value if value and len(value) == dim else None
+
+                    self._doc_vecs[local] = _shared_vector(key, dim, produce, cancel_event)
+                vec = self._doc_vecs[local]
+            _check_cancelled(cancel_event)
+            if vec:
+                scores[doc_id] = cosine_similarity(query_vec, vec)
         return scores
 
 
@@ -318,18 +571,27 @@ def _rank_layer1_ids(bm25_scores, vector_scores, top_k):
 
 
 def _layer1_filter_with_history_ids(query, index, top_k=20, ontology=None, *,
-                                    history=None) -> tuple[list[dict], set[str]]:
+                                    history=None, cancel_event=None) -> tuple[list[dict], set[str]]:
+    _check_cancelled(cancel_event)
     docs = index.get("documents", [])
     if not docs or top_k <= 0:
         return [], set()
     bm25 = BM25Engine(docs)
-    cur_bm25 = bm25.search(_expand_query_terms(query, ontology))
+    options = {"cancel_event": cancel_event} if cancel_event is not None else {}
+    cur_bm25 = bm25.search(_expand_query_terms(query, ontology), **options)
     vec_engine = None
     try:
+        _check_cancelled(cancel_event)
         vec_engine = VectorEngine(docs)
-        cur_vec = vec_engine.search(query)
-    except Exception as exc:
-        logger.warning("Embedding 不可用,Layer 1 降级为 BM25 关键词检索 (%s)", type(exc).__name__)
+        cur_vec = vec_engine.search(query, **options)
+        _check_cancelled(cancel_event)
+    except Exception as e:
+        if isinstance(e, PublishError):
+            raise
+        _check_cancelled(cancel_event)
+        if isinstance(e, WorkspaceCancelled):
+            raise
+        logger.warning("Embedding 不可用,Layer 1 降级为 BM25 关键词检索 (%s)", type(e).__name__)
         cur_vec = {}
     vec_degraded = not cur_vec or all(v == 0.0 for v in cur_vec.values())
     primary_ids = _rank_layer1_ids(cur_bm25, cur_vec, top_k)
@@ -337,14 +599,19 @@ def _layer1_filter_with_history_ids(query, index, top_k=20, ontology=None, *,
     hist_query = build_retrieval_query(query, history)
     hist_ids = []
     if hist_query != query:
-        hist_bm25 = bm25.search(_expand_query_terms(hist_query, ontology))
+        hist_bm25 = bm25.search(_expand_query_terms(hist_query, ontology), **options)
         if hist_bm25:
             hist_ids = _rank_layer1_ids(hist_bm25, cur_vec, len(docs))
         elif not primary_ids and not vec_degraded and vec_engine is not None:
             try:
-                hist_vec = vec_engine.search(hist_query)
-            except Exception as exc:
-                logger.warning("Embedding 历史查询不可用 (%s)", type(exc).__name__)
+                hist_vec = vec_engine.search(hist_query, **options)
+            except Exception as e:
+                if isinstance(e, PublishError):
+                    raise
+                _check_cancelled(cancel_event)
+                if isinstance(e, WorkspaceCancelled):
+                    raise
+                logger.warning("Embedding 历史查询不可用 (%s)", type(e).__name__)
                 hist_vec = {}
             hist_ids = _rank_layer1_ids({}, hist_vec, len(docs))
 
@@ -357,13 +624,16 @@ def _layer1_filter_with_history_ids(query, index, top_k=20, ontology=None, *,
         tail = new_hist_ids[:slots]
     final_ids = primary_ids[:top_k - len(tail)] + tail
     id_to_doc = {d["id"]: d for d in docs}
+    _check_cancelled(cancel_event)
     return [id_to_doc[k] for k in final_ids if k in id_to_doc], set(tail)
 
 
 def layer1_filter(query: str, index: dict, top_k: int = 20,
-                  ontology: dict | None = None, *, history=None) -> list[dict]:
+                  ontology: dict | None = None, *, history=None, cancel_event=None) -> list[dict]:
     """当前问题优先，保留少量仅由历史召回的文档。"""
-    return _layer1_filter_with_history_ids(query, index, top_k, ontology, history=history)[0]
+    _check_cancelled(cancel_event)
+    return _layer1_filter_with_history_ids(query, index, top_k, ontology, history=history,
+                                           cancel_event=cancel_event)[0]
 
 
 def select_layer2_fallback(candidates, query, history=None, limit=3, ontology=None, *,
@@ -517,8 +787,10 @@ def _resolve_layer2_scores(candidates, scores):
 
 
 def layer2_score(query: str, candidates: list[dict], client,
-                 model: str, top_k: int = 5, *, cache_scope=None, history=None) -> list[dict]:
+                 model: str, top_k: int = 5, *, cache_scope=None, history=None,
+                 cancel_event=None) -> list[dict]:
     """Layer 2：以同一份归一化历史构建评分提示和缓存键。"""
+    _check_cancelled(cancel_event)
     if not candidates:
         return []
 
@@ -534,6 +806,7 @@ def layer2_score(query: str, candidates: list[dict], client,
     if cache_scope is not None:
         versions = []
         for doc in candidates:
+            _check_cancelled(cancel_event)
             state = snap.documents.get(doc["id"], {}) if snap else doc
             if not state.get("compile_id") or not state.get("doc_version_id") or any(
                     doc.get(k, state[k]) != state[k] for k in ("doc_version_id", "compile_id")):
@@ -545,8 +818,13 @@ def layer2_score(query: str, candidates: list[dict], client,
         cache_key += ("history", hist_key)
     with _CACHE_LOCK:
         resolved_scores = _layer2_cache_get(cache_key)
+    _check_cancelled(cancel_event)
     if resolved_scores is None:
-        docs_text = "\n---\n".join(_format_layer2_candidate(doc, snap) for doc in candidates)
+        parts = []
+        for doc in candidates:
+            _check_cancelled(cancel_event)
+            parts.append(_format_layer2_candidate(doc, snap))
+        docs_text = "\n---\n".join(parts)
         if hist_key:
             turns = "\n".join(f"{role}: {content}" for role, content in hist_key)
             prefix = f"最近对话上下文（仅用于解析代词/省略追问）\n{turns}\n\n当前查询: {query}"
@@ -554,14 +832,26 @@ def layer2_score(query: str, candidates: list[dict], client,
             prefix = f"查询: {query}"
         user_prompt = f"{prefix}\n\n候选文档:\n{docs_text}"
         score_thinking = os.environ.get("SCORE_ENABLE_THINKING", "false").lower() == "true"
-        result = llm_call_json(client, model, SCORE_SYSTEM, user_prompt,
-                               enable_thinking=score_thinking)
+        options = _optional_args(llm_call_json, cancel_event=cancel_event) if cancel_event is not None else {}
+        try:
+            _check_cancelled(cancel_event)
+            result = llm_call_json(client, model, SCORE_SYSTEM, user_prompt,
+                                   enable_thinking=score_thinking, **options)
+        except Exception as e:
+            if isinstance(e, PublishError):
+                raise
+            _check_cancelled(cancel_event)
+            if isinstance(e, WorkspaceCancelled):
+                raise
+            raise
+        _check_cancelled(cancel_event)
         if not isinstance(result, dict) or not isinstance(result.get("scores"), list):
             return []
         scores = result["scores"]
         resolved_scores = _resolve_layer2_scores(candidates, scores)
         if scores and not resolved_scores:
             return []
+        _check_cancelled(cancel_event)
         with _CACHE_LOCK:
             _layer2_cache_put(cache_key, resolved_scores)
 
@@ -858,16 +1148,19 @@ def layer3_answer_stream(query: str, top_docs: list[dict],
                          client, model: str, index: dict,
                          contradictions: list[dict] | None = None,
                          history: list[dict] | None = None, *, prepared_context=...,
-                         include_sources=True, suppress_empty_sources=False, status_out=None):
+                         include_sources=True, suppress_empty_sources=False, status_out=None,
+                         cancel_event=None, retry_after_first_token=True):
     """Layer 3 流式版(Big-Loop #5):逐 token yield 答案,末尾 yield 提示+来源。
 
     真流式:首 token 不等全生成(感知延迟从"总时长"降到"首 token")。
     无候选文档 → yield 提示并返回。
     Big-Loop #8: history 携带多轮对话,透传给 _build_layer3_context。
     """
+    _check_cancelled(cancel_event)
     try:
         built = (_build_layer3_context_detailed(query, top_docs, index, history=history)
                  if prepared_context is ... else prepared_context)
+        _check_cancelled(cancel_event)
         if built is None:
             _record_evidence(status_out, "no_candidates", [])
             yield "⚠️ 未找到相关文档，请调整查询关键词或扩充知识库。"
@@ -876,22 +1169,33 @@ def layer3_answer_stream(query: str, top_docs: list[dict],
         user_prompt, _, top_docs = built
         enable_thinking = os.environ.get("ANSWER_ENABLE_THINKING", "false").lower() == "true"
         answer_chunks = []
+        options = _optional_args(llm_call_text_stream, cancel_event=cancel_event,
+                                 retry_after_first_token=retry_after_first_token)
         for token in llm_call_text_stream(
-            client, model, ANSWER_SYSTEM, user_prompt, enable_thinking=enable_thinking,
+            client, model, ANSWER_SYSTEM, user_prompt, enable_thinking=enable_thinking, **options,
         ):
+            _check_cancelled(cancel_event)
             answer_chunks.append(token)
             yield token
 
+        _check_cancelled(cancel_event)
         status = classify_answer_evidence("".join(answer_chunks), top_docs)
         _record_evidence(status_out, status, top_docs)
         if status == "supported":
             hint = _build_contradiction_hint(top_docs, contradictions)
             if hint:
+                _check_cancelled(cancel_event)
                 yield hint
         if include_sources and not (status == "empty_response" and suppress_empty_sources):
+            _check_cancelled(cancel_event)
             header = CANDIDATE_SECTION_HEADER if status == "insufficient_evidence" else SOURCE_SECTION_HEADER
             yield f"\n\n---\n{header}\n" + "\n".join(_format_source_lines(top_docs))
-    except Exception:
+    except Exception as e:
+        if isinstance(e, PublishError):
+            raise
+        _check_cancelled(cancel_event)
+        if isinstance(e, WorkspaceCancelled):
+            raise
         _record_evidence(status_out, "error", [])
         raise
 

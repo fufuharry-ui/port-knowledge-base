@@ -1,94 +1,98 @@
-import Link from 'next/link';
-import {
-    Anchor, ArrowRight, BrainCircuit, MessageSquareText, Network, ShieldCheck, Upload,
-} from 'lucide-react';
+'use client';
 
-const FEATURES = [
-    {
-        href: '/wiki',
-        icon: BrainCircuit,
-        title: '文档编译',
-        desc: '摄入即编译:高密度 YAML 摘要 + 语义本体,文档变成可推理的知识单元',
-    },
-    {
-        href: '/qa',
-        icon: MessageSquareText,
-        title: '智能问答',
-        desc: '三层渐进式 Context Stuffing 检索,回答带完整推理轨迹与引用溯源',
-    },
-    {
-        href: '/graph',
-        icon: Network,
-        title: '语义图谱',
-        desc: '自动发现跨文档关联,知识以图谱形态组织、可穿梭探索',
-    },
-    {
-        href: '/consistency',
-        icon: ShieldCheck,
-        title: '一致性稽核',
-        desc: '孤儿页、缺失概念、跨文档矛盾自动检测,守护知识库健康',
-    },
-] as const;
+import { useEffect, useState } from 'react';
+import Link from 'next/link';
+import { ArrowRight, ArrowUpRight, FileText, RefreshCw, Sparkles } from 'lucide-react';
+import { flows } from '@/components/NavBar';
+import { ApiError, fetchWorkspaceOverview, workspaceHref, type WorkspaceOverviewData } from '@/lib/api';
+import { validOverview } from '@/lib/workspace-stream';
+
+const descriptions = ['上传文档，跟踪编译与稽核结果', '核对原文、比较文档并查看来源', '沿图谱和本体追踪术语之间的关系'];
 
 export default function HomePage() {
+    const [data, setData] = useState<WorkspaceOverviewData>();
+    const [retry, setRetry] = useState(0);
+    const [message, setMessage] = useState('正在读取知识库…');
+
+    useEffect(() => {
+        const controller = new AbortController();
+        setMessage('正在读取知识库…');
+        setData(undefined);
+        fetchWorkspaceOverview(controller.signal).then(value => {
+            if (controller.signal.aborted) return;
+            if (!validOverview(value)) throw new Error();
+            if (value.service_mode !== 'ready') setMessage('知识库等待恢复，暂时无法查证。');
+            else setData(value);
+        }).catch(error => {
+            if (!controller.signal.aborted) setMessage(error instanceof ApiError && error.code === 'recovery_required'
+                ? '知识库等待恢复，暂时无法查证。' : '暂时无法读取知识库概况。');
+        });
+        return () => controller.abort();
+    }, [retry]);
+
     return (
-        <div className="mx-auto max-w-6xl px-6">
-            {/* ── Hero ── */}
-            <section className="flex flex-col items-center pb-16 pt-20 text-center sm:pt-28">
-                <span className="mb-6 inline-flex items-center gap-1.5 rounded-full border border-line bg-surface px-3 py-1 text-xs font-medium text-ink-2 shadow-xs">
-                    <Anchor size={12} className="text-accent" />
-                    港口智慧化 · 知识工程
-                </span>
-                <h1 className="max-w-3xl text-4xl font-bold leading-[1.2] tracking-tight text-ink sm:text-5xl">
-                    把港口文档,编译成
-                    <span className="gradient-text">可问答的知识</span>
-                </h1>
-                <p className="mt-5 max-w-2xl text-[15px] leading-7 text-ink-2">
-                    零向量数据库的 Karpathy 式知识库 —— 文档在摄入时编译为高密度知识工件,
-                    检索时渐进式填充上下文,每一次回答都有出处。
-                </p>
-                <div className="mt-8 flex flex-wrap items-center justify-center gap-3">
-                    <Link
-                        href="/wiki"
-                        className="inline-flex items-center gap-2 rounded-lg bg-accent px-5 py-2.5 text-sm font-medium text-white no-underline shadow-xs transition-colors hover:bg-accent-hover"
-                    >
-                        进入知识库
-                        <ArrowRight size={15} />
-                    </Link>
-                    <Link
-                        href="/upload"
-                        className="inline-flex items-center gap-2 rounded-lg border border-line-strong bg-surface px-5 py-2.5 text-sm font-medium text-ink no-underline shadow-xs transition-colors hover:bg-hover"
-                    >
-                        <Upload size={15} />
-                        上传文档
-                    </Link>
-                    <Link
-                        href="/qa"
-                        className="inline-flex items-center gap-2 rounded-lg px-4 py-2.5 text-sm font-medium text-ink-2 no-underline transition-colors hover:bg-hover hover:text-ink"
-                    >
-                        直接提问 →
+        <div className="mx-auto max-w-6xl space-y-6 px-4 py-8 sm:px-6 sm:py-12">
+            <div className="flex flex-wrap items-end justify-between gap-5">
+                <div>
+                    <p className="mb-2 text-xs font-semibold tracking-widest text-accent">港口知识库</p>
+                    <h1 className="text-3xl font-bold tracking-tight text-ink">我的工作台</h1>
+                </div>
+                <div className="flex items-center gap-3 text-sm font-medium">
+                    <Link href="/wiki" className="rounded-lg border border-line-strong bg-surface px-4 py-2 text-ink hover:bg-hover">进入知识库</Link>
+                    <Link href="/workspace" className="flex items-center gap-2 rounded-lg bg-accent px-4 py-2 text-white hover:bg-accent-hover">
+                        <Sparkles size={16} /> 智能工作台
                     </Link>
                 </div>
+            </div>
+            <section aria-label="知识库状态" className="flex items-center justify-between gap-3 rounded-xl border border-line bg-surface px-5 py-4 text-sm">
+                <div role="status" className="flex flex-wrap items-center gap-x-6 gap-y-2 text-ink-2">
+                    {data ? <>
+                        <span>知识库 · {data.generation_id ?? '兼容模式'}</span>
+                        <span>文档 <b className="text-ink">{data.total_docs}</b> 篇</span>
+                        <span>可检索 <b className="text-ink">{data.searchable_doc_count}</b> 篇</span>
+                        {data.write_busy !== null && <span>{data.write_busy ? '更新中' : '可用'}</span>}
+                        <Link href="/consistency" className={data.audit.clean_verified === true
+                            ? 'rounded-md bg-success-soft px-2 py-1 text-success-ink' : 'text-warning-ink'}>
+                            {data.audit.clean_verified === true ? '稽核完成 · 未发现冲突' :
+                                data.audit.effective_conflicts_count ? '有效冲突 ' + data.audit.effective_conflicts_count + ' 项' :
+                                    data.audit.run_status === 'not_run' ? '尚未稽核' : '稽核结果待核实'}
+                        </Link>
+                    </> : message}
+                </div>
+                <button aria-label="刷新概况" className="rounded-md p-2 text-ink-2 hover:bg-hover" onClick={() => setRetry(n => n + 1)}>
+                    <RefreshCw size={16} />
+                </button>
             </section>
-
-            {/* ── 能力矩阵 ── */}
-            <section className="grid grid-cols-1 gap-4 pb-20 sm:grid-cols-2 lg:grid-cols-4">
-                {FEATURES.map(({ href, icon: Icon, title, desc }) => (
-                    <Link
-                        key={href}
-                        href={href}
-                        className="group rounded-xl border border-line bg-surface p-5 no-underline shadow-card transition-all hover:-translate-y-0.5 hover:border-line-strong hover:shadow-md"
-                    >
-                        <span className="flex h-10 w-10 items-center justify-center rounded-lg bg-accent-soft text-accent">
-                            <Icon size={19} strokeWidth={2} />
-                        </span>
-                        <h2 className="mt-4 text-[15px] font-semibold text-ink">{title}</h2>
-                        <p className="mt-1.5 text-[13px] leading-6 text-ink-2">{desc}</p>
-                        <span className="mt-3 inline-flex items-center gap-1 text-xs font-medium text-accent opacity-0 transition-opacity group-hover:opacity-100">
-                            进入 <ArrowRight size={12} />
-                        </span>
-                    </Link>
+            <section className="grid gap-4 md:grid-cols-3" aria-label="工作入口">
+                {flows.map(({ name, links }, index) => (
+                    <article key={name} className="rounded-xl border border-line bg-surface p-5 shadow-card">
+                        <h2 className="mb-1 text-lg font-semibold">{name}</h2>
+                        <p className="mb-4 text-xs text-ink-2">{descriptions[index]}</p>
+                        {links.map(([href, label, Icon]) => (
+                            <Link key={href} href={href} className="group flex items-center gap-3 rounded-lg py-2 text-sm text-ink-2 hover:text-accent">
+                                <Icon size={16} className="text-accent" />{label}
+                                <ArrowRight size={14} className="ml-auto text-ink-3 group-hover:text-accent" />
+                            </Link>
+                        ))}
+                    </article>
                 ))}
+            </section>
+            <section className="rounded-xl border border-line bg-surface px-5 py-4 shadow-card">
+                <div className="mb-3 flex items-center justify-between">
+                    <h2 className="font-semibold">近期文档</h2>
+                    <Link href="/wiki" className="text-xs text-accent">查看全部</Link>
+                </div>
+                {data?.recent_docs.length ? data.recent_docs.map(d => (
+                    <Link key={d.doc_id} href={workspaceHref({ id: d.doc_id, doc_version_id: d.doc_version_id ?? undefined, compile_id: d.compile_id })}
+                        className="flex items-center gap-3 border-t border-line py-3 text-sm hover:text-accent">
+                        <FileText size={16} className="shrink-0 text-ink-3" />
+                        <div className="min-w-0 flex-1 items-center justify-between gap-4 sm:flex">
+                            <div className="truncate">{d.title} <span className="text-xs text-ink-2">{d.doc_version_id} {d.compile_id}</span></div>
+                            <span className="shrink-0 text-xs text-ink-2">摄入时间 · {d.ingested_at?.replace('T', ' ').slice(0, 16) || '未记录'}</span>
+                        </div>
+                        <ArrowUpRight size={15} />
+                    </Link>
+                )) : <p className="py-4 text-sm text-ink-2">{data ? '暂无文档' : message}</p>}
             </section>
         </div>
     );

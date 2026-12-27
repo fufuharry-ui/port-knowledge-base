@@ -585,3 +585,52 @@ export function workspaceHref(doc: Pick<DocMeta, 'id' | 'doc_version_id' | 'comp
 export async function fetchWorkspaceOverview(signal?: AbortSignal): Promise<WorkspaceOverviewData> {
     return handleResponse(await fetch(`${API_BASE}/api/v1/workspace/overview`, { signal, cache: 'no-store' }));
 }
+
+export interface WorkspaceEvidenceRequest {
+    doc_id: string;
+    ver?: string;
+    cid?: string;
+    section?: string;
+    offset?: number;
+    limit?: number;
+}
+
+export interface WorkspaceEvidenceSection {
+    title: string;
+    char_start: number;
+    char_end: number;
+}
+
+export interface WorkspaceEvidenceData {
+    library_mode: 'v1' | 'v2_active';
+    generation_id: string | null;
+    doc: WorkspaceDocument;
+    summary: { trust: 'v1_compat' | 'compiled_artifact'; abstract: string } | null;
+    content_kind: 'extracted_text';
+    original_present: boolean | null;
+    requested_ver_matched: boolean | null;
+    requested_cid_matched: boolean | null;
+    notices: Array<{ code: string; doc_id: string }>;
+    body_available: boolean;
+    body_sha256: string | null;
+    total_chars: number;
+    offset: number;
+    limit: number;
+    slice_chars: number;
+    body_slice: string;
+    has_more: boolean;
+    next_offset: number | null;
+    sections: WorkspaceEvidenceSection[];
+    sections_truncated: boolean;
+    matched_section: WorkspaceEvidenceSection | null;
+    section_ambiguous: boolean;
+}
+
+export async function fetchWorkspaceEvidence(req: WorkspaceEvidenceRequest, signal?: AbortSignal): Promise<WorkspaceEvidenceData> {
+    const params = new URLSearchParams();
+    for (const k of ['ver', 'cid', 'section', 'offset', 'limit'] as const) {
+        if (req[k] !== undefined) params.set(k, String(req[k]));
+    }
+    const url = `${API_BASE}/api/v1/workspace/evidence/${encodeURIComponent(req.doc_id)}`;
+    return handleResponse(await fetch(params.size ? `${url}?${params}` : url, { signal, cache: 'no-store' }));
+}

@@ -9,9 +9,6 @@
  */
 
 import { test, expect, Page } from '@playwright/test';
-import path from 'path';
-import fs from 'fs';
-import os from 'os';
 
 // ─── Shared Mock Data ────────────────────────────────────────────────────────
 
@@ -124,6 +121,21 @@ async function mockAllApis(page: Page) {
     await page.route('**/api/v1/docs/**', (r) =>
         r.fulfill({ json: MOCK_WIKI_INDEX.documents[0] })
     );
+    await page.route('**/api/v1/docs/*/versions', r => r.fulfill({ status: 404, json: { detail: 'document_missing' } }));
+    await page.route('**/api/v1/workspace/overview', r => r.fulfill({ json: {
+        library_mode: 'v1', generation_id: null, service_mode: 'ready', write_busy: null,
+        total_docs: 3, searchable_doc_count: 2,
+        recent_docs: MOCK_WIKI_INDEX.documents.map(d => ({
+            doc_id: d.id, title: d.title, doc_version_id: null, compile_id: null, status: d.status,
+            searchable: d.status === 'compiled', source_type: 'txt', ingested_at: d.ingested_at, char_count: d.char_count,
+        })),
+        audit: {
+            run_id: 'demo', run_status: 'completed', archived_run_status: 'completed', disk_state: 'confirmed',
+            persisted: true, publish_confirmed: true, input_current: true, candidates_total: 3, candidates_checked: 3,
+            judged_count: 3, failed_count: 0, pending_count: 0, total: 1, conflicts_count: 1,
+            effective_conflicts_count: 1, last_updated: '2026-07-25T10:05:00', clean_verified: false,
+        },
+    } }));
     await page.route('**/api/v1/docs', (r) =>
         r.fulfill({ json: { documents: MOCK_WIKI_INDEX.documents, total: 3 } })
     );
@@ -140,6 +152,7 @@ test.describe('UAT-F01: 全局导航与页面加载', () => {
 
     test('F01-T01: 着陆页渲染产品主张,CTA 可进入 /wiki', async ({ page }) => {
         await page.goto('/');
+        await expect(page.getByText('有效冲突 1 项')).toBeVisible();
         await expect(page.locator('h1').first()).toBeVisible({ timeout: 5000 });
         await page.getByRole('link', { name: '进入知识库' }).first().click();
         await expect(page).toHaveURL(/\/wiki/, { timeout: 5000 });
@@ -231,18 +244,24 @@ test.describe('UAT-F02: 知识库仪表盘', () => {
 // UAT-F03: 文件上传与摄入流程
 // ═══════════════════════════════════════════════════════════════════════════════
 
-test.describe('UAT-F03: 文件上传与摄入流程', () => {
-    let tmpFile: string;
+const tmpFile = { name: 'uat.md', mimeType: 'text/markdown', buffer: Buffer.from('# UAT 测试文档\n港口自动化') };
 
+async function waitForUploadHydrated(page: Page) {
+    const zone = page.getByTestId('dropzone');
+    await expect(zone).toBeVisible();
+    // A completed keyboard-triggered file chooser proves that the handler is attached.
+    await expect.poll(async () => {
+        const ready = page.waitForEvent('filechooser', { timeout: 500 }).then(() => true, () => false);
+        await zone.press('Enter');
+        return ready;
+    }, { timeout: 8000, intervals: [100, 250, 500] }).toBe(true);
+}
+
+test.describe('UAT-F03: 文件上传与摄入流程', () => {
     test.beforeEach(async ({ page }) => {
         await mockAllApis(page);
         await page.goto('/upload');
-        tmpFile = path.join(os.tmpdir(), `uat_upload_${Date.now()}.md`);
-        fs.writeFileSync(tmpFile, '# UAT 测试文档\n\n港口自动化技术测试内容。');
-    });
-
-    test.afterEach(() => {
-        if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
+        await waitForUploadHydrated(page);
     });
 
     test('F03-T01: 上传页面展示拖拽区域和支持格式说明', async ({ page }) => {
@@ -258,22 +277,20 @@ test.describe('UAT-F03: 文件上传与摄入流程', () => {
     });
 
     test('F03-T03: 上传成功后卡片包含 doc_id 标识', async ({ page }) => {
+        const response = page.waitForResponse('**/api/v1/upload');
         await page.locator('input[type="file"]').setInputFiles(tmpFile);
-        await expect(
-            page.locator('[data-testid="upload-item-doc_20260412_uat01"]')
-        ).toBeVisible({ timeout: 8000 });
+        expect((await response).status()).toBe(200);
+        await expect(page.getByTestId('upload-item-doc_20260412_uat01')).toHaveClass(/upload-item-done/);
     });
 
     test('F03-T04: 上传 .exe 非法格式，前端拦截并展示错误提示', async ({ page }) => {
-        const exeFile = path.join(os.tmpdir(), 'malware.exe');
-        fs.writeFileSync(exeFile, '\x4d\x5a');
-        try {
-            await page.locator('input[type="file"]').setInputFiles(exeFile);
-            // Expect error message to appear
-            await expect(page.locator('[data-testid="upload-error"]')).toBeVisible({ timeout: 5000 });
-        } finally {
-            fs.unlinkSync(exeFile);
-        }
+        let uploads = 0;
+        page.on('request', r => { if (r.url().endsWith('/api/v1/upload')) uploads++; });
+        await page.locator('input[type="file"]').setInputFiles({
+            name: 'test.exe', mimeType: 'application/octet-stream', buffer: Buffer.from('unsupported'),
+        });
+        await expect(page.getByTestId('upload-error')).toContainText('不支持该文件格式');
+        expect(uploads).toBe(0);
     });
 
     test('F03-T05: 上传进行中显示加载状态（spinner）', async ({ page }) => {
@@ -292,22 +309,12 @@ test.describe('UAT-F03: 文件上传与摄入流程', () => {
         resolveUpload!();
     });
 
-    test('F03-T06: 后端返回 422 不支持格式时，UI 展示错误信息', async ({ page }) => {
-        await page.route('**/api/v1/upload', (r) =>
-            r.fulfill({
-                status: 422,
-                json: { detail: "不支持的文件格式 '.exe'" },
-            })
-        );
-        const badFile = path.join(os.tmpdir(), 'test.exe');
-        fs.writeFileSync(badFile, 'data');
-        try {
-            await page.locator('input[type="file"]').setInputFiles(badFile);
-            // UI should handle this gracefully
-            await expect(page.locator('[data-testid="upload-error"], [class*="error"]').first()).toBeVisible({ timeout: 5000 });
-        } finally {
-            fs.unlinkSync(badFile);
-        }
+    test('F03-T06: 后端返回 422 时展示安全错误信息', async ({ page }) => {
+        await page.route('**/api/v1/upload', r => r.fulfill({ status: 422, json: { detail: 'unprocessable' } }));
+        const response = page.waitForResponse('**/api/v1/upload');
+        await page.locator('input[type="file"]').setInputFiles(tmpFile);
+        expect((await response).status()).toBe(422);
+        await expect(page.getByTestId('upload-error')).toHaveText('文件无法处理，请检查格式和内容后重试');
     });
 });
 
@@ -545,16 +552,9 @@ test.describe('UAT-F07: 端到端完整业务流程', () => {
 
         // STEP 1: Upload
         await page.goto('/upload');
-        const tmpFile = path.join(os.tmpdir(), 'e2e_full_flow.md');
-        fs.writeFileSync(tmpFile, '# E2E Test\n\n端到端测试文档内容。');
-        try {
-            await page.locator('input[type="file"]').setInputFiles(tmpFile);
-            await expect(
-                page.locator(`[data-testid^="upload-item-"]`).first()
-            ).toBeVisible({ timeout: 10000 });
-        } finally {
-            fs.unlinkSync(tmpFile);
-        }
+        await waitForUploadHydrated(page);
+        await page.locator('input[type="file"]').setInputFiles(tmpFile);
+        await expect(page.locator('.upload-item-done')).toHaveAttribute('data-testid', 'upload-item-' + newDoc.id);
 
         // STEP 2: Navigate to Wiki and verify new doc appears
         await page.goto('/wiki');

@@ -2,7 +2,7 @@
 
 import Link from 'next/link';
 import type { WorkspaceRef } from '@/lib/api';
-import type { Trust, WorkspaceComponent } from '@/lib/workspace-stream';
+import { auditLabels, type AuditQualification, type Trust, type WorkspaceComponent } from '@/lib/workspace-stream';
 
 export const trustLabels: Record<Trust, string> = {
     snapshot_fact: '快照事实', snapshot_derived: '快照派生', compiled_artifact: '编译产物',
@@ -20,17 +20,24 @@ interface Props {
     onFocus: (doc: WorkspaceRef) => void;
     onCompare: (doc: WorkspaceRef) => void;
     onTerm: (term: string) => void;
+    onEvidence?: (doc: WorkspaceRef) => void;
+    auditQualification?: AuditQualification;
+    onReverifyAudit?: () => void;
 }
 
 const action = 'text-xs font-medium text-accent hover:underline';
 const missing = (doc_id: string) => ({ doc_id, doc_version_id: null, compile_id: null });
 
-export default function ComponentCatalog({ item, onFocus, onCompare, onTerm }: Props) {
+export default function ComponentCatalog({ item, onFocus, onCompare, onTerm, onEvidence,
+    auditQualification = 'restored_history', onReverifyAudit }: Props) {
+    const evidence = (doc: WorkspaceRef) => onEvidence &&
+        <button className={action} onClick={() => onEvidence(doc)}>查看提取正文</button>;
     function actions(doc: WorkspaceRef) {
         return (
             <div className="flex flex-wrap gap-3">
                 <button className={action} onClick={() => onFocus(doc)}>聚焦文档</button>
                 <button className={action} onClick={() => onCompare(doc)}>加入对比</button>
+                {evidence(doc)}
                 <Link className={action} href={`/wiki/${encodeURIComponent(doc.doc_id)}`}>打开详情</Link>
             </div>
         );
@@ -60,6 +67,7 @@ export default function ComponentCatalog({ item, onFocus, onCompare, onTerm }: P
                         <p key={v.doc_version_id} className="border-l-2 border-accent pl-3">
                             <b>{v.doc_version_id} {v.compile_id}</b> · {v.title} {v.is_current && '（当前）'}
                             <br />首次生效于 {v.first_generation_id} · {v.original_present ? '原件已留存' : '未留存原件'}
+                            {' '}{evidence({ doc_id: item.data.doc.doc_id, doc_version_id: v.doc_version_id, compile_id: v.compile_id })}
                         </p>
                     ))}
                     {actions(item.data.doc)}
@@ -84,15 +92,19 @@ export default function ComponentCatalog({ item, onFocus, onCompare, onTerm }: P
                             {edge.edge_origin === 'inferred' ?
                                 <span className="rounded bg-warning-soft px-2 text-xs text-warning-ink">推断边</span> :
                                 <button className={action} onClick={() => onFocus(missing(edge.doc_id!))}>查证出处</button>}
+                            {edge.edge_origin === 'extracted_with_doc' && edge.doc_id && evidence(missing(edge.doc_id))}
                         </div>
                     ))}
                 </>;
             case 'audit_status_card': {
                 const { summary, effective_contradictions } = item.data;
+                const qualified = auditQualification === 'verified_clean' && !summary.clean_verified
+                    ? 'unverified' : auditQualification;
                 return <>
-                    <p className={summary.clean_verified ? 'text-success-ink' : 'text-warning-ink'}>
-                        {summary.clean_verified ? '已核实，未发现冲突' : '尚不能确认无冲突'}
+                    <p className={qualified === 'verified_clean' ? 'text-success-ink' : 'text-warning-ink'}>
+                        {auditLabels[qualified]}
                     </p>
+                    {onReverifyAudit && <button className={action} onClick={onReverifyAudit}>重新查证稽核状态</button>}
                     <p>已判断 {summary.judged_count ?? '—'} / {summary.candidates_total ?? '—'} · 失败 {summary.failed_count ?? '—'} · 待处理 {summary.pending_count ?? '—'}</p>
                     <p>有效冲突 {summary.effective_conflicts_count ?? '—'} 项</p>
                     {effective_contradictions.map((row, i) => (
@@ -110,7 +122,7 @@ export default function ComponentCatalog({ item, onFocus, onCompare, onTerm }: P
                             <thead><tr><th>文档</th><th>版次 / 编译</th><th>正文依据</th></tr></thead>
                             <tbody>{item.data.docs.map(d => (
                                 <tr key={d.doc_id} className="border-t border-line">
-                                    <td className="py-2 pr-2"><button className={action} onClick={() => onFocus(d)}>{d.title}</button></td>
+                                    <td className="py-2 pr-2"><button className={action} onClick={() => onFocus(d)}>{d.title}</button> {evidence(d)}</td>
                                     <td>{d.doc_version_id ?? '—'} / {d.compile_id ?? '—'}</td>
                                     <td className="whitespace-nowrap">{d.analysis_inclusion === 'included' ? '已纳入' : '未纳入'}</td>
                                 </tr>

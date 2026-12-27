@@ -1,15 +1,18 @@
 """Read-only workspace. Each turn stays on the snapshot bound by recovery_gate."""
 import asyncio
 import contextvars
+import hashlib
 import json
 import math
 import os
 import queue
 import re
+import stat
 import sys
 import threading
 import uuid
 from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Literal
@@ -18,9 +21,13 @@ import yaml
 from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sse_starlette.sse import EventSourceResponse
+from starlette.middleware import Middleware
+from starlette.middleware.cors import CORSMiddleware
+from starlette.responses import JSONResponse
 
 from api.publish_binding import PublishError
 from api.publish_reader import active_snapshot, bound_stream
+from api.runtime_guard import redirected
 from scripts import search
 from scripts.consistency import audit_context, load_contradictions, project_active_report
 from scripts.model_errors import is_quota_error
@@ -482,6 +489,25 @@ def _has_readable_body(doc):
         return False
 
 
+def _compare_target_limit(query):
+    labels = set(_DOC_LABEL.findall(query))
+    if len(labels) >= 4:
+        return 4
+    if re.search(r"(?:(?<![0-9第])(?:[1-9][0-9]+|[4-9])|"
+                 r"(?<![一二两三四五六七八九十百千万零〇第])"
+                 r"(?:[一二两三四五六七八九]?[十百千万][零〇一二两三四五六七八九十百千万]*|[四五六七八九多几各]|若干))[篇份]|"
+                 rf"(?:全部|所有|多个|多种|各个)(?:的)?{_DOC_KIND}", query):
+        return 4
+    if (len(labels) == 3 or re.search(
+            rf"(?<![0-9第十百千万零〇])(?:3|三)[篇份]|(?<!第)三者|"
+            rf"(?<!第)三方(?=$|[\s，。！？、,:：]|对比|比较|差异|异同|方案|文档|报告)|"
+            rf"(?:再|另|追加|加上|加入|补充)(?:加|选|看|一并)?第[3三](?:[个篇份]|{_DOC_KIND})", query)):
+        return 3
+    if re.search(r"(?<![0-9第十百千万零〇])[2二两][篇份]", query):
+        return 2
+    return 4
+
+
 def _select(req, index, deps, focus, comparing, cancel_event):
     ontology = deps.load_ontology()
     candidates = deps.layer1(req.query, index, top_k=20, ontology=ontology, history=req.history,
@@ -493,7 +519,7 @@ def _select(req, index, deps, focus, comparing, cancel_event):
         return [], None
     _check_cancelled(cancel_event)
     client = deps.get_client()
-    limit = 4 if comparing else 5
+    limit = _compare_target_limit(req.query) if comparing else 5
     try:
         ranked = deps.layer2(req.query, candidates, client, os.getenv("SEARCH_MODEL", "gpt-4o"),
                              top_k=limit, history=req.history, cancel_event=cancel_event)
@@ -506,7 +532,7 @@ def _select(req, index, deps, focus, comparing, cancel_event):
         ranked = []
     _check_cancelled(cancel_event)
     if not ranked:
-        ranked = search.select_layer2_fallback(candidates, req.query, req.history, limit=3, ontology=ontology)
+        ranked = search.select_layer2_fallback(candidates, req.query, req.history, limit=min(3, limit), ontology=ontology)
     if focus:
         ranked = [focus] + [d for d in ranked if d["id"] != focus["id"]]
     return ranked[:limit], client
@@ -554,6 +580,10 @@ def _turn_events(req, http_request, deps, snap, cancel_event):
     built = search._build_layer3_context_detailed(req.query, top, index, history=req.history,
                                                    require_nonempty_text=True) if top else None
     used = built[2] if built else []
+    if level == "L2" and not explicit:
+        used = used[:_compare_target_limit(req.query)]
+        if built:
+            built = (built[0], built[1], used)
     if single and (len(used) != 1 or used[0]["id"] != focus["id"]):
         _notice(notices, "focus_doc_body_unavailable", focus["id"])
         used = []
@@ -682,7 +712,436 @@ async def _stream(req, http_request, deps, snap):
                 break
 
 
+MAX_V1_EVIDENCE_BYTES = 10 * 1024 * 1024
+MAX_V2_EVIDENCE_CHARS = 20_000_000
+MAX_EVIDENCE_OFFSET = 20_000_000
+MAX_V1_INDEX_BYTES = 10 * 1024 * 1024
+MAX_V1_META_BYTES = 1024 * 1024
+MAX_V1_SUMMARY_BYTES = 2 * 1024 * 1024
+_EVIDENCE = "/api/v1/workspace/evidence"
+_RECOVERY = {"code": "recovery_required"}
+
+
+def _require(ok):
+    if not ok:
+        raise ValueError("invalid evidence projection")
+
+
+def _managed_root(runtime):
+    base = getattr(runtime, "resolved_base", None)
+    _require(isinstance(base, (Path, str)) and str(base).strip() and "\0" not in str(base))
+    path = Path(base)
+    _require(path.is_absolute() and ".." not in path.parts)
+    return path
+
+
+class _EvidenceRootPreGate:
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        path = scope.get("path", "")
+        if scope["type"] == "http" and (path == _EVIDENCE or path.startswith(_EVIDENCE + "/")):
+            state = scope["app"].state
+            runtime = getattr(state, "runtime", None)
+            try:
+                if runtime is None:
+                    _require(getattr(state, "allow_unmanaged", False) is True)
+                else:
+                    _require(runtime.readiness.snapshot()[0] == "ready")
+                    scope["workspace.evidence_root"] = _managed_root(runtime)
+            except Exception:
+                return await JSONResponse({"detail": _RECOVERY}, status_code=503)(scope, receive, send)
+        await self.app(scope, receive, send)
+
+
+def _evidence_params(doc_id, request):
+    def check(ok, code):
+        if not ok:
+            raise HTTPException(422, detail={"code": code})
+
+    try:
+        _validate_doc_id(doc_id)
+    except ValueError:
+        check(False, "invalid_doc_id")
+    check(not re.search(r'[:*?<>|"]', doc_id) and not doc_id.endswith(".") and not re.fullmatch(
+        r"(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?", doc_id, re.ASCII | re.IGNORECASE), "invalid_doc_id")
+    params = {}
+    for key, value in request.query_params.multi_items():
+        check(key in {"ver", "cid", "section", "offset", "limit"}, "unexpected_query_param")
+        check(key not in params, "duplicate_query_param")
+        params[key] = value
+    for key, prefix, code in (("ver", "V", "invalid_version"), ("cid", "C", "invalid_compile_id")):
+        if key in params:
+            check(re.fullmatch(prefix + r"[1-9][0-9]{0,14}", params[key], re.ASCII), code)
+    if "section" in params:
+        q = params["section"]
+        check(q.strip() and re.fullmatch(r"[^\x00-\x1f\x7f]{1,120}", q, re.ASCII), "invalid_section")
+    for key, low, high in (("limit", 1000, 50000), ("offset", 0, MAX_EVIDENCE_OFFSET)):
+        if key in params:
+            value = params[key]
+            check(re.fullmatch(r"0|[1-9][0-9]{0,9}", value, re.ASCII) and low <= int(value) <= high,
+                  "invalid_pagination")
+            params[key] = int(value)
+    return params
+
+
+if os.name == "nt":
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes as wt
+
+    class _FileInfo(ctypes.Structure):
+        _fields_ = [("attributes", wt.DWORD), ("created", wt.FILETIME), ("access", wt.FILETIME),
+                    ("modified", wt.FILETIME), ("volume", wt.DWORD), ("size_high", wt.DWORD),
+                    ("size_low", wt.DWORD), ("links", wt.DWORD), ("high", wt.DWORD), ("low", wt.DWORD)]
+
+    _kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    def _win_api(name, result, *args):
+        func = getattr(_kernel, name)
+        func.restype, func.argtypes = result, args
+        return func
+
+    _create = _win_api("CreateFileW", wt.HANDLE, wt.LPCWSTR, wt.DWORD, wt.DWORD, wt.LPVOID,
+                       wt.DWORD, wt.DWORD, wt.HANDLE)
+    _close = _win_api("CloseHandle", wt.BOOL, wt.HANDLE)
+    _info = _win_api("GetFileInformationByHandle", wt.BOOL, wt.HANDLE, ctypes.POINTER(_FileInfo))
+    _kind = _win_api("GetFileType", wt.DWORD, wt.HANDLE)
+    _final = _win_api("GetFinalPathNameByHandleW", wt.DWORD, wt.HANDLE, wt.LPWSTR, wt.DWORD, wt.DWORD)
+
+    def _win_final_path(handle):
+        buf = ctypes.create_unicode_buffer(32768)
+        size = _final(handle, buf, len(buf), 0)
+        _require(0 < size < len(buf))
+        name = buf.value
+        if name.startswith("\\\\?\\UNC\\"):
+            name = "\\\\" + name[8:]
+        elif name.startswith("\\\\?\\"):
+            name = name[4:]
+        return os.path.normcase(name)
+
+    def _win_open(path, directory):
+        # No FILE_SHARE_DELETE. Directory anchors stay open for the entire projection.
+        handle = _create(str(path), 0x0081 if directory else 0x80000000, 0x0003, None, 3,
+                         0x00200000 | (0x02000000 if directory else 0), None)
+        if handle == wt.HANDLE(-1).value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        return handle
+
+    def _win_identity(handle, directory):
+        st = _FileInfo()
+        _require(_kind(handle) == 1 and _info(handle, ctypes.byref(st)))
+        _require(not st.attributes & 0x400 and bool(st.attributes & 0x10) == directory)
+        index = st.high << 32 | st.low
+        _require(index and (directory or st.links == 1))
+        return (st.volume, index), st.size_high << 32 | st.size_low, (
+            st.modified.dwHighDateTime << 32 | st.modified.dwLowDateTime) * 100
+
+
+def _posix_id(st):
+    return st.st_dev, st.st_ino
+
+
+class _V1PhysicalRoot(ExitStack):
+    """Pin the three directories and re-open every observed name before returning."""
+
+    def __init__(self, base):
+        super().__init__()
+        self.base = Path(base).absolute()
+        self.handles, self.ids, self.paths = {}, {}, {}
+        self.opened_files = {}
+
+    def __enter__(self):
+        try:
+            for sub in ("", "raw", "wiki"):
+                path = self.base / sub
+                _require(not redirected(path))
+                if os.name == "nt":
+                    handle = _win_open(path, True)
+                    self.callback(_close, handle)
+                    self.ids[sub] = _win_identity(handle, True)[0]
+                    self.paths[sub] = _win_final_path(handle)
+                    if sub:
+                        _require(self.paths[sub] == os.path.join(self.paths[""], sub))
+                else:
+                    handle = os.open(sub or self.base, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                                     dir_fd=self.handles.get(""))
+                    self.callback(os.close, handle)
+                    self.ids[sub] = _posix_id(os.fstat(handle))
+                self.handles[sub] = handle
+            self._check_dirs()
+            return self
+        except BaseException:
+            self.close()
+            raise
+
+    def _check_dirs(self):
+        for sub, handle in self.handles.items():
+            path = self.base / sub
+            if os.name == "nt":
+                _require(_win_final_path(handle) == self.paths[sub])
+                entry = _win_open(path, True)
+                try:
+                    _require(_win_identity(entry, True)[0] == self.ids[sub])
+                    _require(_win_final_path(entry) == self.paths[sub])
+                finally:
+                    _close(entry)
+            else:
+                _require(not redirected(path) and _posix_id(os.lstat(path)) == self.ids[sub])
+                if sub:
+                    _require(_posix_id(os.lstat(sub, dir_fd=self.handles[""])) == self.ids[sub])
+
+    def _open_win_file(self, sub, name, limit):
+        try:
+            handle = _win_open(self.base / sub / name, False)
+        except OSError as exc:
+            if exc.winerror == 2:
+                return None
+            raise
+        try:
+            identity, size, modified = _win_identity(handle, False)
+            _require(size <= limit)
+            canon = _win_final_path(handle)
+            _require(canon == os.path.join(self.paths[sub], os.path.normcase(name)))
+            parent = _win_open(Path(canon).parent, True)
+            try:
+                _require(_win_identity(parent, True)[0] == self.ids[sub])
+                self._check_dirs()
+            finally:
+                _close(parent)
+            fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+        except BaseException:
+            _close(handle)
+            raise
+        return fd, identity, size, modified
+
+    def _open_posix_file(self, sub, name, limit):
+        sub_fd = self.handles[sub]
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=sub_fd)
+        except FileNotFoundError:
+            return None
+        try:
+            st = os.fstat(fd)
+            _require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_size <= limit)
+            # These checks bracket the read, but separate POSIX syscalls cannot be kernel-atomic.
+            self._check_dirs()
+            current = os.lstat(name, dir_fd=sub_fd)
+            _require(_posix_id(current) == _posix_id(st) and current.st_nlink == 1)
+            return fd, _posix_id(st), st.st_size, st.st_mtime_ns
+        except BaseException:
+            os.close(fd)
+            raise
+
+    def _read(self, sub, name, limit, expected=None):
+        self._check_dirs()
+        opened = (self._open_win_file if os.name == "nt" else self._open_posix_file)(sub, name, limit)
+        if opened is None:
+            return None, None
+        fd, identity, size, modified = opened
+        with os.fdopen(fd, "rb") as stream:
+            if expected is not None:
+                _require(identity == expected[0])
+            data = stream.read(limit + 1)
+        _require(len(data) == size)
+        return data, (identity, size, modified, hashlib.sha256(data).digest())
+
+    def read(self, sub, name, limit):
+        data, record = self._read(sub, name, limit)
+        self.opened_files[sub, name, limit] = record
+        return data
+
+    def verify_unchanged(self):
+        for key, record in self.opened_files.items():
+            _require(self._read(*key, expected=record)[1] == record)
+        self._check_dirs()
+
+
+class _StrictSafeLoader(yaml.SafeLoader):
+    def construct_mapping(self, node, deep=False):
+        self.flatten_mapping(node)
+        mapping = super().construct_mapping(node, deep)
+        _require(len(mapping) == len(node.value))
+        return mapping
+
+
+def _mapping(data):
+    value = yaml.load(data.decode("utf-8"), Loader=_StrictSafeLoader)
+    _require(isinstance(value, dict))
+    return value
+
+
+def _summary(value, doc_id, trust):
+    _require(isinstance(value, dict) and value.get("doc_id") == doc_id and isinstance(value.get("abstract"), str))
+    return dict(trust=trust, abstract=value["abstract"])
+
+
+def _v1_projection(base, doc_id):
+    with _V1PhysicalRoot(base) as root:
+        index = root.read("wiki", "index.yaml", MAX_V1_INDEX_BYTES)
+        meta = root.read("raw", doc_id + ".meta.yaml", MAX_V1_META_BYTES)
+        body = root.read("raw", doc_id + ".txt", MAX_V1_EVIDENCE_BYTES)
+        summary = root.read("wiki", doc_id + ".summary.yaml", MAX_V1_SUMMARY_BYTES)
+        rows = _mapping(index).get("documents") if index is not None else []
+        _require(isinstance(rows, list) and all(isinstance(d, dict) and _string(d.get("id")) for d in rows))
+        matches = [d for d in rows if d["id"] == doc_id]
+        _require(len(matches) <= 1)
+        doc = dict(matches[0]) if matches else {"id": doc_id}
+        doc.pop("error_message", None)
+        doc.update(doc_version_id=None, compile_id=None, searchable=bool(matches))
+        if meta is not None:
+            fields = _mapping(meta)
+            _require(fields.get("id") == doc_id)
+            for key in ("title", "status", "source_type", "char_count", "ingested_at"):
+                if key in fields:
+                    doc[key] = fields[key]
+        try:
+            text = body.decode("utf8") if body is not None else None
+        except UnicodeError:
+            text = None
+        try:
+            projection = _summary(_mapping(summary), doc_id, "v1_compat") if summary is not None else None
+        except (ValueError, TypeError, yaml.YAMLError, OverflowError, RecursionError):
+            projection = None
+        root.verify_unchanged()
+        if not matches and meta is None:
+            return None
+        return _public_doc(doc), text, projection, None
+
+
+def _v2_projection(snap, doc_id):
+    try:
+        state = snap.documents.get(doc_id)
+        if state is None or state["status"] == "deleted":
+            return None
+        status = state["status"]
+        compiled = status == "compiled"
+        _require(status in ("compiled", "legacy_raw", "legacy_error"))
+        _require(_id(snap.row["generation_id"], "G") and _id(state["doc_version_id"], "V"))
+        _require(type(state["original_present"]) is bool and snap.metadata[doc_id]["id"] == doc_id)
+        _require(_id(state["compile_id"], "C") if compiled else "compile_id" not in state)
+        docs = [d for d in snap.catalog() if d["id"] == doc_id]
+        _require(len(docs) == 1 and docs[0]["searchable"] is compiled)
+        text = snap.texts.get(doc_id)
+        _require(isinstance(text, str) or (status == "legacy_error" and doc_id not in snap.texts))
+        summary = _summary(snap.summaries[doc_id], doc_id, "compiled_artifact") if compiled else None
+        return _public_doc(docs[0]), text, summary, state["original_present"]
+    except (KeyError, TypeError, AttributeError, ValueError, IndexError):
+        raise PublishError("snapshot_corrupt") from None
+
+
+_SPACE = re.compile(r"[ \t\r\n\f\v\u00a0\u3000]+")
+_NUMBER = re.compile(
+    r"^(?:第[零〇一二三四五六七八九十百千万两0-9]+[章节篇条部分卷]|"
+    r"[（(][一二三四五六七八九十百0-9]+[）)]|[一二三四五六七八九十百]+[、.．)]|"
+    r"[0-9]+(?:\.[0-9]+)*(?:[、.．)]|[ \t\u3000]+)|[0-9]+(?:\.[0-9]+)+)"
+)
+_CONTROLS = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def _outline(text):
+    sections = []
+    start = 0
+    while start < len(text):
+        end = text.find("\n", start)
+        if end < 0:
+            end = len(text)
+        line = text[start:end].rstrip("\r")
+        stripped = line.lstrip(" \t")
+        marker = len(stripped) - len(stripped.lstrip("#"))
+        title = ""
+        if 1 <= marker <= 6 and stripped[marker:marker + 1] in (" ", "\t"):
+            title = stripped[marker:]
+        elif len(stripped) <= 80 and _NUMBER.match(stripped):
+            title = stripped
+        title = _CONTROLS.sub(" ", title).strip()[:120]
+        if title:
+            if len(sections) == 200:
+                return sections, True
+            sections.append(dict(title=title, char_start=start, char_end=start + len(line)))
+        start = end + 1
+    return sections, False
+
+
+def _match_evidence_section(sections, query):
+    def norm(s):
+        return _SPACE.sub("", s).lower()
+
+    def strip_num(s):
+        return norm(_NUMBER.sub("", _SPACE.sub(" ", s).strip(" "), count=1))
+
+    full = norm(query)
+    if not full:
+        return None, False
+    for key, q in ((norm, full), (strip_num, strip_num(query))):
+        hits = [s for s in sections if q and key(s["title"]) == q]
+        if hits:
+            return hits[0], len(hits) > 1
+    hits = [s for s in sections if len(full) >= 2 and full in norm(s["title"])]
+    return (hits[0] if len(hits) == 1 else None), len(hits) > 1
+
+
+def _evidence_page(snap, result, *, ver=None, cid=None, section=None, offset=None, limit=10000):
+    if result is None:
+        raise HTTPException(404, detail={"code": "doc_missing"})
+    doc, text, summary, original = result
+    if text is not None and len(text) > MAX_V2_EVIDENCE_CHARS:
+        raise HTTPException(503, detail={"code": "evidence_too_large"})
+    available = text is not None
+    text = text or ""
+    sections, truncated = _outline(text)
+    match, ambiguous = _match_evidence_section(sections, section or "")
+    if offset is None:
+        offset = match["char_start"] if match else 0
+    body = text[offset:offset + limit]
+    end = offset + len(body)
+    notices = []
+    vm = None if ver is None else ver == doc["doc_version_id"]
+    cm = None if cid is None else cid == doc["compile_id"]
+    for condition, code in ((vm is False, "version_changed"), (cm is False, "compile_changed"),
+                            (not doc["searchable"], "doc_not_searchable"),
+                            (not available, "focus_doc_body_unavailable")):
+        if condition:
+            _notice(notices, code, doc["doc_id"])
+    return dict(**_identity(snap), doc=doc, summary=summary, content_kind="extracted_text",
+                original_present=original, body_available=available, total_chars=len(text),
+                body_sha256=hashlib.sha256(text.encode("utf-8")).hexdigest() if available else None,
+                offset=offset, limit=limit, body_slice=body, slice_chars=len(body), has_more=end < len(text),
+                next_offset=end if end < len(text) else None, sections=sections, sections_truncated=truncated,
+                matched_section=match, section_ambiguous=ambiguous, requested_ver_matched=vm,
+                requested_cid_matched=cm, notices=notices)
+
+
 def register_workspace(app: FastAPI, dependencies: Callable):
+    stack = app.user_middleware
+    stack.insert(1 if stack and stack[0].cls is CORSMiddleware else 0, Middleware(_EvidenceRootPreGate))
+
+    @app.get(_EVIDENCE + "/{doc_id}")
+    def workspace_evidence(doc_id: str, request: Request):
+        params = _evidence_params(doc_id, request)
+        deps = dependencies()
+        runtime = deps.endpoint_runtime(request)
+        snap = active_snapshot()
+        try:
+            if runtime is None:
+                _require(getattr(request.app.state, "allow_unmanaged", False) is True)
+                base = Path(getattr(request.app.state, "base_dir", None) or deps.default_base)
+            else:
+                base = _managed_root(runtime)
+                _require(base == request.scope["workspace.evidence_root"] == Path(deps.runtime_base_dir(runtime)))
+            if snap is not None:
+                _require(Path(snap.base) == base)
+                result = _v2_projection(snap, doc_id)
+            else:
+                result = _v1_projection(base, doc_id)
+            return _evidence_page(snap, result, **params)
+        except PublishError as exc:
+            deps.stream_failure(request, snap, exc, "无法读取提取正文")
+            raise HTTPException(503, detail=_RECOVERY) from None
+        except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError, RecursionError, OverflowError):
+            raise HTTPException(503, detail=_RECOVERY) from None
+
     @app.get("/api/v1/workspace/overview")
     def workspace_overview(request: Request):
         deps = dependencies()

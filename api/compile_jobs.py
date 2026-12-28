@@ -249,6 +249,42 @@ def _read_doc_meta_safe(base: Path, doc_id: str) -> dict | None:
     return meta if isinstance(meta, dict) else None
 
 
+def _extract_valid_ontology_terms(path: Path) -> set[str] | None:
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or not isinstance(data.get("ontology_tree"), list):
+        return None  # 历史快照无法证明归属
+    terms, seen = set(), set()
+
+    def visit(value):
+        if not isinstance(value, (list, dict)) or id(value) in seen:
+            return
+        seen.add(id(value))
+        if isinstance(value, dict):
+            term = value.get("term")
+            if isinstance(term, str) and term.strip():
+                terms.add(term)
+            visit(value.get("children"))
+        else:
+            for node in value:
+                visit(node)
+
+    visit(data["ontology_tree"])
+    return terms
+
+
+def _recorded_ontology_terms(base, manifest, meta) -> list[str] | None:
+    rel = "meta/ontology/global_ontology.yaml"
+    record = next(item for item in manifest.artifacts if item.path == rel)
+    before = set() if not record.existed else _extract_valid_ontology_terms(manifest.job_dir / record.snapshot)
+    path = base / rel
+    after = _extract_valid_ontology_terms(path) if path.exists() else set()
+    if before is None or after is None:
+        return None
+    raw_prior = meta.get("ontology_added_terms")
+    prior = {t for t in raw_prior if isinstance(t, str) and t.strip()} if isinstance(raw_prior, list) else set()
+    return sorted((prior | (after - before)) & after)
+
+
 def _validate_compile_outputs(base: Path, doc_id: str) -> list[str]:
     """设计 §15 必需产物语义验证;返回失败列表,空列表表示合法。"""
     failures: list[str] = []
@@ -622,8 +658,17 @@ def _execute_scheduled_job(
             and meta.get("status") == "compiled"
             and not validation_failures
         ):
+            try:
+                added = _recorded_ontology_terms(base, manifest, meta)
+            except (OSError, yaml.YAMLError, UnicodeError, RecursionError) as exc:
+                sanitized = sanitize_compile_error(f"ontology snapshot read failed: {type(exc).__name__}: {exc}")
+                _rollback_running_job(
+                    base, config, readiness, manifest, TransactionState.RUNNING,
+                    classify_compile_error(sanitized), sanitized,
+                )
+                return
             # wrapper 规范化 compiled meta 并清除活动字段(设计 §15)。
-            if not write_doc_compile_result(doc_id, "compiled", base_dir=base):
+            if not write_doc_compile_result(doc_id, "compiled", base_dir=base, ontology_added_terms=added):
                 readiness.mark_recovery_required(
                     "compiled_meta_normalization_failed"
                 )

@@ -227,7 +227,12 @@ def _overview(request, deps):
     docs = _catalog(deps, deps.load_index(), snap)
     recent = sorted(docs.values(), key=lambda d: _string(d.get("ingested_at")) or "", reverse=True)
     audit, _ = _observe_audit(request, deps, snap)
-    return dict(**_identity(snap), total_docs=len(docs),
+    status_counts = dict(
+        compiled=sum(d.get("status") == "compiled" for d in recent),
+        pending=sum(d.get("status") in ("raw", "compiling", "legacy_raw") for d in recent),
+        error=sum(d.get("status") in ("error", "legacy_error") for d in recent),
+    )
+    return dict(**_identity(snap), total_docs=len(docs), status_counts=status_counts,
                 searchable_doc_count=sum(d["searchable"] for d in recent),
                 service_mode=deps.service_mode(request.app) if runtime is not None else "ready",
                 write_busy=snap.busy if snap is not None and runtime is not None else None,
@@ -508,8 +513,10 @@ def _compare_target_limit(query):
     return 4
 
 
-def _select(req, index, deps, focus, comparing, cancel_event):
+def _select(req, index, deps, focus, comparing, cancel_event, *, on_progress=None):
     ontology = deps.load_ontology()
+    if on_progress:
+        on_progress(1, "正在检索候选文档…")
     candidates = deps.layer1(req.query, index, top_k=20, ontology=ontology, history=req.history,
                              cancel_event=cancel_event)
     _check_cancelled(cancel_event)
@@ -520,6 +527,8 @@ def _select(req, index, deps, focus, comparing, cancel_event):
     _check_cancelled(cancel_event)
     client = deps.get_client()
     limit = _compare_target_limit(req.query) if comparing else 5
+    if on_progress:
+        on_progress(2, f"已初筛 {len(candidates)} 篇候选文档，正在评估相关性…")
     try:
         ranked = deps.layer2(req.query, candidates, client, os.getenv("SEARCH_MODEL", "gpt-4o"),
                              top_k=limit, history=req.history, cancel_event=cancel_event)
@@ -538,7 +547,7 @@ def _select(req, index, deps, focus, comparing, cancel_event):
     return ranked[:limit], client
 
 
-def _turn_events(req, http_request, deps, snap, cancel_event):
+def _turn_events(req, http_request, deps, snap, cancel_event, *, on_progress=None):
     _check_cancelled(cancel_event)
     index = deps.load_index()
     docs = _catalog(deps, index, snap)
@@ -571,7 +580,8 @@ def _turn_events(req, http_request, deps, snap, cancel_event):
             _notice(notices, "focus_doc_body_unavailable", focus["id"])
     else:
         top, client = _select(req, dict(index, documents=list(indexed.values())), deps,
-                              focus if level == "L2" else None, level == "L2", cancel_event)
+                              focus if level == "L2" else None, level == "L2", cancel_event,
+                              on_progress=on_progress)
         if level == "L2" and len(top) < 2:
             _notice(notices, "compare_target_invalid_or_insufficient")
             if top:
@@ -591,7 +601,8 @@ def _turn_events(req, http_request, deps, snap, cancel_event):
     if not used:
         yield dict(type="source", evidence_status="no_candidates", sources=[])
         return
-    yield dict(type="thought", step=1, message=f"已核对 {len(used)} 篇正文，正在生成回答")
+    step = 3 if on_progress and not (explicit or single) else 1
+    yield dict(type="thought", step=step, message=f"已核对 {len(used)} 篇正文，正在生成回答")
     _check_cancelled(cancel_event)
     _, report = _observe_audit(http_request, deps, snap)
     stream_status, chunks = {}, []
@@ -647,7 +658,7 @@ def _queue_get_poll(q, timeout):
         return None
 
 
-def _worker(req, http_request, deps, snap, q, cancel_event):
+def _worker(req, http_request, deps, snap, q, cancel_event, *, progress_enabled=False):
     active_gen = None
     failure_message = "工作台查询失败"
 
@@ -661,8 +672,14 @@ def _worker(req, http_request, deps, snap, q, cancel_event):
             _put_cancel_safe(q, ("error", dict(type="error", message=message)), cancel_event)
             _put_cancel_safe(q, ("done", dict(type="done", completed=False)), cancel_event)
 
+    def progress(step, message):
+        send(dict(type="thought", step=step, message=message))
+
     try:
-        active_gen = _turn_events(req, http_request, deps, snap, cancel_event)
+        if progress_enabled:
+            active_gen = _turn_events(req, http_request, deps, snap, cancel_event, on_progress=progress)
+        else:
+            active_gen = _turn_events(req, http_request, deps, snap, cancel_event)
         for frame in active_gen:
             send(frame)
         send(dict(type="done", completed=True))
@@ -687,14 +704,14 @@ def _sse(frame):
     return {"data": json.dumps(frame, ensure_ascii=False, allow_nan=False)}
 
 
-async def _stream(req, http_request, deps, snap):
+async def _stream(req, http_request, deps, snap, *, progress_enabled=False):
     q, cancel_event = queue.Queue(maxsize=32), threading.Event()
     try:
         yield _sse(dict(type="meta", protocol="workspace_stream_v1", turn_id=uuid.uuid4().hex,
                         **_identity(snap)))
         context = contextvars.copy_context()
         threading.Thread(target=context.run, args=(_worker, req, http_request, deps, snap, q, cancel_event),
-                         daemon=True).start()
+                         kwargs={"progress_enabled": progress_enabled}, daemon=True).start()
         while not cancel_event.is_set():
             item = await asyncio.to_thread(_queue_get_poll, q, 0.1)
             if item is None:
@@ -1154,4 +1171,6 @@ def register_workspace(app: FastAPI, dependencies: Callable):
     @app.post("/api/v1/workspace/turn")
     async def workspace_turn(body: WorkspaceTurnRequest, request: Request):
         snap = active_snapshot()
-        return EventSourceResponse(bound_stream(_stream(body, request, dependencies(), snap), snap))
+        progress_enabled = request.headers.get("x-workspace-progress", "").strip() == "1"
+        stream = _stream(body, request, dependencies(), snap, progress_enabled=progress_enabled)
+        return EventSourceResponse(bound_stream(stream, snap))

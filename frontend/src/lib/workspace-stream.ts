@@ -146,10 +146,18 @@ const doc = (x: unknown): x is WorkspaceDocument => obj(x) && source(x) && bool(
     str(x.status) && nullable(x.ingested_at, str) && nullable(x.char_count, count) && nullable(x.source_type, str);
 const bound = (r: WorkspaceRef, v2: boolean) => !v2 || (version(r.doc_version_id) && compile(r.compile_id));
 
+function validStatusCounts(value: unknown, total: number, searchable: number, v2: boolean) {
+    if (!obj(value) || !count(value.compiled) || !count(value.pending) || !count(value.error)) return false;
+    const sum = value.compiled + value.pending + value.error;
+    return v2 ? sum === total && value.compiled === searchable : sum <= total;
+}
+
 export function validOverview(x: unknown): x is WorkspaceOverviewData {
     return obj(x) && validMode(x) && one(x.service_mode, ['ready', 'recovery_required']) &&
         nullable(x.write_busy, bool) && count(x.total_docs) && count(x.searchable_doc_count) &&
-        x.searchable_doc_count <= x.total_docs && validAudit(x.audit) && list(x.recent_docs, 6, doc) &&
+        x.searchable_doc_count <= x.total_docs &&
+        (!('status_counts' in x) || validStatusCounts(x.status_counts, x.total_docs, x.searchable_doc_count,
+            x.library_mode === 'v2_active')) && validAudit(x.audit) && list(x.recent_docs, 6, doc) &&
         distinct(ids(x.recent_docs)) && x.recent_docs.every(d => !d.searchable || bound(d, x.library_mode === 'v2_active'));
 }
 
@@ -281,6 +289,7 @@ export function createWorkspaceTurn(request: WorkspaceTurnRequest, progress?: (e
     const origReq = originalRequest(request);
     let meta: Meta | undefined, route: Route | undefined, sourceFrame: Source | undefined;
     let matrix: Matrix | undefined;
+    let thoughtCount = 0;
     const components: WorkspaceComponent[] = [];
     let invalidated = false, errored = false, done = false, text = '';
 
@@ -297,6 +306,13 @@ export function createWorkspaceTurn(request: WorkspaceTurnRequest, progress?: (e
             errored = true;
             return true;
         }
+        if (x.type === 'thought') {
+            if (sourceFrame || thoughtCount >= 20 || !count(x.step) || x.step < 1 ||
+                !named(x.message) || [...x.message].length > 200) return false;
+            thoughtCount++;
+            progress?.({ type: 'thought', step: x.step, message: x.message });
+            return true;
+        }
         if (!route) {
             if (x.type !== 'route' || !validRoute(x, origReq)) return false;
             route = x;
@@ -309,10 +325,6 @@ export function createWorkspaceTurn(request: WorkspaceTurnRequest, progress?: (e
         }
         if (sourceFrame) return false;
         switch (x.type) {
-            case 'thought':
-                if (!count(x.step) || !named(x.message)) return false;
-                progress?.({ type: 'thought', step: x.step, message: x.message });
-                return true;
             case 'delta':
                 if (!str(x.text) || !str(x.trust) || x.trust !== (route.level === 'L0' ? 'direct_tool' : 'llm_analysis')) return false;
                 text += x.text;
@@ -357,7 +369,7 @@ export async function streamWorkspaceTurn(request: WorkspaceTurnRequest, signal:
     if (signal.aborted) throw new DOMException('已停止', 'AbortError');
     const turn = createWorkspaceTurn(request, progress);
     const response = await fetch(`${API_BASE}/api/v1/workspace/turn`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+        method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream', 'X-Workspace-Progress': '1' },
         body: JSON.stringify(request), signal, cache: 'no-store',
     });
     if (!response.ok || !response.body) throw new ApiError('工作台请求未完成', response.status);

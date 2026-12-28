@@ -558,6 +558,14 @@ export default function WorkspaceClient() {
                         <div className="rounded-xl border border-line bg-surface px-6 py-10">
                             <h2 className="text-xl font-semibold">想查证什么？</h2>
                             <p className="mt-2 text-sm leading-6 text-ink-2">直接查询版本、术语和稽核状态，或围绕原文提问。需要跨文档比较时，可指定最多四篇文档。</p>
+                            {historyRows.length > 0 && (
+                                <div className="mt-4 flex flex-wrap items-center gap-2 text-sm text-ink-2">
+                                    <span>此浏览器保存了上次会话。历史结果需重新查证。</span>
+                                    <button className={link} onClick={() => switchSession({ ...historyRows[0] })}>
+                                        恢复最近会话
+                                    </button>
+                                </div>
+                            )}
                         </div>
                     )}
                     {turns.map((turn, i) => (

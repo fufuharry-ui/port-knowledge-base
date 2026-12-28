@@ -554,6 +554,7 @@ export interface WorkspaceOverviewData {
     write_busy: boolean | null;
     total_docs: number;
     searchable_doc_count: number;
+    status_counts?: { compiled: number; pending: number; error: number };
     audit: WorkspaceAuditSummary;
     recent_docs: WorkspaceDocument[];
 }

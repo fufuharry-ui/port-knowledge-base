@@ -50,6 +50,14 @@ export default function HomePage() {
                         <span>知识库 · {data.generation_id ?? '兼容模式'}</span>
                         <span>文档 <b className="text-ink">{data.total_docs}</b> 篇</span>
                         <span>可检索 <b className="text-ink">{data.searchable_doc_count}</b> 篇</span>
+                        {data.status_counts && data.status_counts.pending > 0 &&
+                            <Link href="/wiki?status=pending" className="rounded-md bg-warning-soft px-2 py-1 text-warning-ink hover:underline">
+                                编译中 / 待编译 {data.status_counts.pending} 篇
+                            </Link>}
+                        {data.status_counts && data.status_counts.error > 0 &&
+                            <Link href="/wiki?status=error" className="rounded-md bg-danger-soft px-2 py-1 font-semibold text-danger-ink hover:underline">
+                                编译失败 / 历史异常 {data.status_counts.error} 篇
+                            </Link>}
                         {data.write_busy !== null && <span>{data.write_busy ? '更新中' : '可用'}</span>}
                         <Link href="/consistency" className={data.audit.clean_verified === true
                             ? 'rounded-md bg-success-soft px-2 py-1 text-success-ink' : 'text-warning-ink'}>

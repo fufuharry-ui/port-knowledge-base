@@ -21,6 +21,17 @@ import {
     type WikiIndexData,
 } from '@/lib/api';
 
+const filters = [
+    ['all', '全部'], ['compiled', '已编译'], ['pending', '编译中 / 待编译'], ['error', '编译失败 / 历史异常'],
+] as const;
+type Filter = typeof filters[number][0];
+
+function statusGroup(status: DocMeta['status']) {
+    if (status === 'compiled') return 'compiled';
+    if (status === 'raw' || status === 'compiling' || status === 'legacy_raw') return 'pending';
+    if (status === 'error' || status === 'legacy_error') return 'error';
+}
+
 function pendingJobs(data: WikiIndexData) {
     return [data.active_job, ...data.documents.map(d => d.latest_job)]
         .filter((job): job is DocJobReceipt => !!job && jobPending(job));
@@ -33,6 +44,25 @@ export default function WikiPage() {
     const [total, setTotal] = useState(0);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState<string | null>(null);
+
+    const [filter, setFilter] = useState<Filter>('all');
+    useEffect(() => {
+        const sync = () => {
+            const value = new URLSearchParams(window.location.search).get('status');
+            setFilter(filters.find(([key]) => key === value)?.[0] ?? 'all');
+        };
+        sync();
+        window.addEventListener('popstate', sync);
+        return () => window.removeEventListener('popstate', sync);
+    }, []);
+
+    function selectFilter(next: Filter) {
+        const url = new URL(window.location.href);
+        if (next === 'all') url.searchParams.delete('status');
+        else url.searchParams.set('status', next);
+        if (url.href !== window.location.href) window.history.pushState(null, '', url);
+        setFilter(next);
+    }
 
     const [snapshot, setSnapshot] = useState<WikiIndexData>();
     const [trackedJobs, setTrackedJobs] = useState<Record<string, string>>({});
@@ -146,7 +176,12 @@ export default function WikiPage() {
         return () => window.clearInterval(timer);
     }, [hasPending, loadSnapshot, trackedJobs, pushToast]);
 
-    const compiled = docs.filter(d => d.status === 'compiled').length;
+    const counts = { all: docs.length, compiled: 0, pending: 0, error: 0 };
+    const visibleDocs = docs.filter(doc => {
+        const group = statusGroup(doc.status);
+        if (group) counts[group]++;
+        return filter === 'all' || group === filter;
+    });
     const pendingDocIds = new Set(docs.filter(d => d.status === 'raw' || d.status === 'compiling'
         || d.status === 'legacy_raw' || jobPending(d.latest_job)).map(d => d.id));
     const activeJob = snapshot?.active_job;
@@ -193,7 +228,7 @@ export default function WikiPage() {
             {/* 统计瓦片(替代裸文本统计;保留 doc-count testid) */}
             <div className="mt-6 grid grid-cols-2 gap-3 sm:grid-cols-3">
                 <StatTile icon={FileText} label="文档总数" value={<span data-testid="doc-count">{total}</span>} />
-                <StatTile icon={CheckCircle2} label="已编译" value={compiled} tone="success" />
+                <StatTile icon={CheckCircle2} label="已编译" value={counts.compiled} tone="success" />
                 <StatTile icon={Clock} label="编译中 / 待编译" value={<span data-testid="pending-count">{pendingDocIds.size}</span>}
                     tone={pendingDocIds.size > 0 ? 'warning' : 'default'} />
             </div>
@@ -237,10 +272,30 @@ export default function WikiPage() {
                 </div>
             )}
 
-            {/* 卡片网格(挂载错落) */}
             {!loading && docs.length > 0 && (
+                <div role="group" aria-label="按编译状态筛选" className="mt-6 flex flex-wrap gap-2">
+                    {filters.map(([key, label]) => (
+                        <button key={key} aria-pressed={filter === key} onClick={() => selectFilter(key)}
+                            className={`rounded-lg border px-3 py-1.5 text-sm ${filter === key
+                                ? 'border-accent bg-accent text-white'
+                                : 'border-line bg-surface text-ink-2 hover:bg-hover'}`}>
+                            {label} <span className="tabular-nums">{counts[key]}</span>
+                        </button>
+                    ))}
+                </div>
+            )}
+
+            {!loading && docs.length > 0 && visibleDocs.length === 0 && (
+                <div data-testid="filter-empty-state" className="mt-8 text-center text-sm text-ink-2">
+                    当前筛选下没有文档。
+                    <button className="ml-2 text-accent hover:underline" onClick={() => selectFilter('all')}>查看全部</button>
+                </div>
+            )}
+
+            {/* 卡片网格(挂载错落) */}
+            {!loading && visibleDocs.length > 0 && (
                 <div className="mt-8 grid grid-cols-[repeat(auto-fill,minmax(300px,1fr))] gap-4">
-                    {docs.map((doc, i) => (
+                    {visibleDocs.map((doc, i) => (
                         <div key={doc.id} className="fade-in-up" style={{ animationDelay: `${Math.min(i, 8) * 40}ms` }}>
                             <WikiCard
                                 doc={doc}
